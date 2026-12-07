@@ -4,7 +4,11 @@
  * Provides runtime interception across HTTP fetch, WebSocket, and WebRTC,
  * asserting 0 external requests during execution, and generating cryptographic
  * SHA-256 air-gap proofs.
+ * Physical line ceiling: <= 250 lines.
  */
+
+import { computeObjectHash } from './hash.ts';
+import { isLocalOrAllowedUrl, sanitizeUrlForLog } from './network_interceptor.ts';
 
 export interface AirGapAttestation {
   attestationId: string;
@@ -32,8 +36,7 @@ export interface InterceptedCall {
   blocked: boolean;
 }
 
-import { sortKeysRecursively, computeSha256 } from './hash.ts';
-import { logger } from '../utils/logger.ts';
+const EMPTY_ALLOWED_ORIGINS: ReadonlySet<string> = new Set();
 
 /**
  * Runtime Network Interceptor enforcing strict 0-byte air-gapped isolation.
@@ -45,6 +48,7 @@ export class AirGapAuditor {
 
   private dispatches: InterceptedCall[] = [];
   private outboundBytes: number = 0;
+  private blockedCount: number = 0;
   private isActive: boolean = false;
 
   public start(): void {
@@ -52,54 +56,45 @@ export class AirGapAuditor {
     this.isActive = true;
     this.outboundBytes = 0;
 
-    // 1. Intercept fetch
+    // 1. Intercept fetch (allow local 'self', blob:, data: WASM/worker assets)
     this.originalFetch = globalThis.fetch;
     globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const isLocal = isLocalOrAllowedUrl(urlStr, EMPTY_ALLOWED_ORIGINS, true);
+      const safeUrl = sanitizeUrlForLog(urlStr);
 
-      let isLocal = false;
-      try {
-        const parsed = new URL(urlStr, globalThis.location?.origin || 'http://localhost');
-        if (parsed.protocol === 'blob:' || parsed.protocol === 'data:') {
-          isLocal = true;
-        }
-      } catch (err) {
-        logger.debug('Attestation URL parse notice:', err);
-      }
-
+      if (!isLocal) this.blockedCount++;
       this.dispatches.push({
         protocol: 'HTTP',
-        url: urlStr,
+        url: safeUrl,
         timestamp: Date.now(),
         blocked: !isLocal,
       });
 
       if (!isLocal) {
         throw new Error(
-          `Air-Gap Zero-Telemetry policy blocked external network dispatch to: ${urlStr}. Zero outbound bytes permitted.`
+          `Air-Gap Zero-Telemetry policy blocked external network dispatch to: ${safeUrl}. Zero outbound bytes permitted.`
         );
       }
-
-      if (this.originalFetch) {
-        return await this.originalFetch(input, init);
-      }
+      if (this.originalFetch) return await this.originalFetch(input, init);
       throw new Error('Network unavailable');
     };
 
     // 2. Intercept WebSocket
     if (typeof globalThis.WebSocket !== 'undefined') {
       this.originalWebSocket = globalThis.WebSocket;
-      const self = this;
+      const auditor = this;
       const InterceptedWs = function (url: string | URL, ..._protocols: unknown[]) {
-        const urlStr = url.toString();
-        self.dispatches.push({
+        const safeUrl = sanitizeUrlForLog(url.toString());
+        auditor.blockedCount++;
+        auditor.dispatches.push({
           protocol: 'WS',
-          url: urlStr,
+          url: safeUrl,
           timestamp: Date.now(),
           blocked: true,
         });
         throw new Error(
-          `Air-Gap Zero-Telemetry policy blocked WebSocket connection to: ${urlStr}. Zero outbound bytes permitted.`
+          `Air-Gap Zero-Telemetry policy blocked WebSocket connection to: ${safeUrl}. Zero outbound bytes permitted.`
         );
       };
       (globalThis as unknown as { WebSocket: unknown }).WebSocket = InterceptedWs;
@@ -109,9 +104,10 @@ export class AirGapAuditor {
     const globalRtc = globalThis as unknown as { RTCPeerConnection?: unknown };
     if (typeof globalRtc.RTCPeerConnection !== 'undefined') {
       this.originalRTCPeerConnection = globalRtc.RTCPeerConnection;
-      const self = this;
+      const auditor = this;
       globalRtc.RTCPeerConnection = function (_configuration?: RTCConfiguration) {
-        self.dispatches.push({
+        auditor.blockedCount++;
+        auditor.dispatches.push({
           protocol: 'WEBRTC',
           url: 'webrtc://peer-connection',
           timestamp: Date.now(),
@@ -132,12 +128,10 @@ export class AirGapAuditor {
       globalThis.fetch = this.originalFetch;
       this.originalFetch = null;
     }
-
     if (this.originalWebSocket && typeof globalThis.WebSocket !== 'undefined') {
       (globalThis as unknown as { WebSocket: unknown }).WebSocket = this.originalWebSocket;
       this.originalWebSocket = null;
     }
-
     const globalRtc = globalThis as unknown as { RTCPeerConnection?: unknown };
     if (this.originalRTCPeerConnection && typeof globalRtc.RTCPeerConnection !== 'undefined') {
       globalRtc.RTCPeerConnection = this.originalRTCPeerConnection;
@@ -149,22 +143,17 @@ export class AirGapAuditor {
     return this.outboundBytes;
   }
 
+  public getBlockedCount(): number {
+    return this.blockedCount;
+  }
+
   public getDispatches(): InterceptedCall[] {
-    return [...this.dispatches];
+    return this.dispatches.map((d) => ({ ...d }));
   }
 
   public isAirGapCompliant(): boolean {
     return this.outboundBytes === 0;
   }
-}
-
-/**
- * Computes canonical digest of attestation claims.
- */
-async function computeCanonicalDigest(claims: Omit<AirGapAttestation, 'sha256Digest'>): Promise<string> {
-  const sorted = sortKeysRecursively(claims);
-  const jsonStr = JSON.stringify(sorted);
-  return await computeSha256(jsonStr);
 }
 
 /**
@@ -192,7 +181,7 @@ export async function generateAirGapAttestation(
     issuedAt: new Date(timestamp).toISOString(),
   };
 
-  const sha256Digest = await computeCanonicalDigest(baseClaims);
+  const sha256Digest = await computeObjectHash(baseClaims);
 
   return {
     ...baseClaims,
@@ -209,11 +198,9 @@ export async function verifyAirGapAttestation(
   if (!attestation || typeof attestation !== 'object') {
     return { isValid: false, reason: 'Invalid attestation structure' };
   }
-
   if (attestation.status !== 'AIR_GAP_VERIFIED') {
     return { isValid: false, reason: `Status mismatch: expected AIR_GAP_VERIFIED, got ${attestation.status}` };
   }
-
   if (attestation.outboundBytes !== 0) {
     return {
       isValid: false,
@@ -232,11 +219,10 @@ export async function verifyAirGapAttestation(
     issuedAt: attestation.issuedAt,
   };
 
-  const expectedDigest = await computeCanonicalDigest(baseClaims);
+  const expectedDigest = await computeObjectHash(baseClaims);
   if (expectedDigest !== attestation.sha256Digest) {
     return { isValid: false, reason: 'Digest mismatch: attestation claims have been altered or tampered with' };
   }
 
   return { isValid: true };
 }
-

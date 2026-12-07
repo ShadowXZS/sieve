@@ -5,8 +5,7 @@ import { SieveDatabase, createSieveDatabase } from '../../src/storage/db.ts';
 import {
   HistoryRepository,
   computeKeywordHash,
-  computeDelta,
-  CandidateNegativeRule,
+  type CandidateNegativeRule,
 } from '../../src/storage/repositories/history.repo.ts';
 import { PlatformSchema } from '../../src/workers/protocol.ts';
 
@@ -187,6 +186,77 @@ test('Performance Benchmark: IndexedDB serialization overhead completes under 25
 
     assert.strictEqual(bytesWritten, count * 32, 'Must serialize exactly 3.2MB binary buffer');
     assert.ok(durationMs > 0, 'Storage commit must complete successfully');
+  } finally {
+    await db.delete();
+  }
+});
+
+test('Cross-Session SHA-256 Deduplication: Resolves scope.campaign, normalizes whitespace, and deduplicates intra-batch candidates', async () => {
+  const db = createSieveDatabase(`test-cross-session-dedup-${Date.now()}`);
+  const repoSession1 = new HistoryRepository(db);
+
+  try {
+    // Session 1 saves a scoped rule using rule.scope.campaign
+    await repoSession1.createSession({
+      sessionId: 'session-1',
+      timestamp: Date.now() - 60000,
+      platform: PlatformSchema.GoogleAds,
+      totalSpend: 1200,
+      recordsProcessed: 500,
+      campaignIds: ['camp-scoped-1'],
+    });
+
+    await repoSession1.saveExclusions('session-1', [
+      {
+        keyword: 'free trial crack',
+        matchType: 'exact',
+        formattedRule: '[free trial crack]',
+        confidenceScore: 0.99,
+        marginalWaste: 300,
+        scope: { campaign: 'camp-scoped-1' },
+      },
+    ]);
+
+    // Session 2 uses a fresh HistoryRepository instance against the same local IndexedDB
+    const repoSession2 = new HistoryRepository(db);
+    const delta = await repoSession2.computeDelta([
+      // Matches Session 1 via scope.campaign and case/whitespace normalization
+      {
+        keyword: '  FREE TRIAL CRACK  ',
+        matchType: 'exact',
+        formattedRule: '[FREE TRIAL CRACK]',
+        confidenceScore: 0.99,
+        marginalWaste: 300,
+        scope: { campaign: 'camp-scoped-1' },
+      },
+      // Duplicate new candidate appearing twice in same incoming batch
+      {
+        keyword: 'cheap knockoff boots',
+        matchType: 'broad',
+        formattedRule: 'cheap knockoff boots',
+        confidenceScore: 0.92,
+        marginalWaste: 85,
+        scope: { campaign: 'camp-scoped-1' },
+      },
+      {
+        keyword: '  CHEAP KNOCKOFF BOOTS ',
+        matchType: 'broad',
+        formattedRule: 'cheap knockoff boots',
+        confidenceScore: 0.92,
+        marginalWaste: 85,
+        scope: { campaign: 'camp-scoped-1' },
+      },
+    ]);
+
+    assert.strictEqual(delta.previouslyExcluded.length, 1, 'Must match Session 1 rule via scope.campaign');
+    assert.strictEqual(delta.previouslyExcluded[0].stored.sessionId, 'session-1');
+    assert.strictEqual(delta.newlyDiscovered.length, 1, 'Must deduplicate identical intra-batch SHA-256 candidates');
+    assert.strictEqual(delta.newlyDiscovered[0].rule.keyword, 'cheap knockoff boots');
+
+    // Empty candidate list returns clean empty delta
+    const emptyDelta = await repoSession2.computeDelta([]);
+    assert.strictEqual(emptyDelta.previouslyExcluded.length, 0);
+    assert.strictEqual(emptyDelta.newlyDiscovered.length, 0);
   } finally {
     await db.delete();
   }

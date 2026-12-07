@@ -7,10 +7,13 @@
  * Physical line ceiling: <= 250 lines.
  */
 
-import { sortKeysRecursively, computeSha256 } from './hash.ts';
+import { computeObjectHash } from './hash.ts';
 import { PrivacyMonitor, type InterceptedDispatch } from './network_interceptor.ts';
 
 export { PrivacyMonitor, type InterceptedDispatch };
+
+// Enforce air-gap network interception idempotently at module boot
+PrivacyMonitor.getInstance().start();
 
 export interface SessionAuditState {
   sessionId: string;
@@ -65,44 +68,34 @@ export interface ZeroLeakAttestation {
   issuedAt: string;
 }
 
+function formatProofDigest(attestationHash: string): string {
+  return `ZLA-${attestationHash.substring(0, 16).toUpperCase()}-${attestationHash.substring(16, 32).toUpperCase()}`;
+}
+
 /**
  * Computes a deterministic SHA-256 audit proof hash representing the execution state.
  */
 export async function generateSessionAuditHash(state: SessionAuditState): Promise<string> {
-  const canonicalObj = sortKeysRecursively(state);
-  const jsonStr = JSON.stringify(canonicalObj);
-  return computeSha256(jsonStr);
+  return computeObjectHash(state);
 }
 
 /**
- * Computes canonical SHA-256 hash of attestation claims.
- */
-async function computeAttestationHash(claims: Record<string, unknown>): Promise<string> {
-  const sorted = sortKeysRecursively(claims);
-  const jsonStr = JSON.stringify(sorted);
-  const enc = new TextEncoder().encode(jsonStr);
-  const digestBuffer = await crypto.subtle.digest('SHA-256', enc);
-  const hashArray = Array.from(new Uint8Array(digestBuffer));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-/**
- * Generates a local cryptographic zero-leak attestation verifying that zero bytes left the machine.
+ * Generates a local cryptographic zero-leak attestation verifying that zero bytes left the machine
+ * and embedding live PrivacyMonitor interception metrics.
  */
 export async function generateZeroLeakAttestation(
   input: ZeroLeakAttestationInput = {},
   monitor?: PrivacyMonitor
 ): Promise<ZeroLeakAttestation> {
-  const outboundBytes = monitor ? monitor.getOutboundByteCount() : 0;
+  const activeMonitor = monitor ?? PrivacyMonitor.getInstance();
+  const outboundBytes = activeMonitor.getOutboundByteCount();
   if (outboundBytes > 0) {
     throw new Error(
       `Zero-Leak Attestation rejected: ${outboundBytes} outbound bytes were detected leaving the machine during audit.`
     );
   }
 
-  const dispatches = monitor ? monitor.getDispatches() : [];
-  const blockedAttempts = dispatches.filter((d) => d.blocked).length;
-
+  const blockedAttempts = activeMonitor.getBlockedCount();
   const sessionId = input.sessionId || `session_${Date.now()}`;
   const timestamp = Date.now();
   const sessionHash =
@@ -120,7 +113,6 @@ export async function generateZeroLeakAttestation(
   const attestationId = `zla_${timestamp}_${Math.random().toString(36).substring(2, 10)}`;
   const issuedAt = new Date(timestamp).toISOString();
 
-  // Core cryptographic claim payload
   const claims = {
     attestationId,
     schemaVersion: '1.0.0' as const,
@@ -149,8 +141,8 @@ export async function generateZeroLeakAttestation(
     issuedAt,
   };
 
-  const attestationHash = await computeAttestationHash(claims);
-  const proofDigest = `ZLA-${attestationHash.substring(0, 16).toUpperCase()}-${attestationHash.substring(16, 32).toUpperCase()}`;
+  const attestationHash = await computeObjectHash(claims);
+  const proofDigest = formatProofDigest(attestationHash);
 
   return {
     ...claims,
@@ -168,30 +160,32 @@ export async function verifyZeroLeakAttestation(
   if (!attestation || typeof attestation !== 'object') {
     return { isValid: false, reason: 'Invalid attestation object' };
   }
-
   if (attestation.status !== 'VERIFIED_ZERO_LEAK') {
     return { isValid: false, reason: `Status mismatch: expected VERIFIED_ZERO_LEAK, got ${attestation.status}` };
   }
-
   if (attestation.egress?.bytesTransmitted !== 0) {
     return {
       isValid: false,
       reason: `Zero-Leak violation: bytesTransmitted is ${attestation.egress?.bytesTransmitted}, expected 0`,
     };
   }
-
   if (attestation.egress?.packetsDispatched !== 0) {
     return {
       isValid: false,
       reason: `Zero-Leak violation: packetsDispatched is ${attestation.egress?.packetsDispatched}, expected 0`,
     };
   }
-
   if (attestation.egress?.externalTelemetryAllowed !== false) {
     return { isValid: false, reason: 'Zero-Leak violation: externalTelemetryAllowed must be false' };
   }
+  if (
+    typeof attestation.egress?.blockedAttempts !== 'number' ||
+    !Number.isInteger(attestation.egress.blockedAttempts) ||
+    attestation.egress.blockedAttempts < 0
+  ) {
+    return { isValid: false, reason: 'Invalid blockedAttempts count in attestation' };
+  }
 
-  // Reconstruct canonical claims
   const claims = {
     attestationId: attestation.attestationId,
     schemaVersion: attestation.schemaVersion,
@@ -204,11 +198,18 @@ export async function verifyZeroLeakAttestation(
     issuedAt: attestation.issuedAt,
   };
 
-  const recomputedHash = await computeAttestationHash(claims);
+  const recomputedHash = await computeObjectHash(claims);
   if (recomputedHash !== attestation.attestationHash) {
     return {
       isValid: false,
       reason: 'Cryptographic hash mismatch: attestation claims have been altered or tampered with',
+    };
+  }
+
+  if (attestation.proofDigest !== formatProofDigest(recomputedHash)) {
+    return {
+      isValid: false,
+      reason: 'Proof digest mismatch: attestation proof digest has been altered or tampered with',
     };
   }
 

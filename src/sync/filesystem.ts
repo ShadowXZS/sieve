@@ -2,8 +2,9 @@
  * Sieve File System Access Sync Service (Phase 8)
  *
  * Implements client-side encrypted backup mirroring to local disk using
- * the native browser File System Access API (showDirectoryPicker / showSaveFilePicker).
+ * the native browser File System Access API (showDirectoryPicker / Blob download).
  * Guarantees zero intermediary cloud uploads and enforces .sievevault extensions.
+ * Physical line ceiling: <= 250 lines.
  */
 
 export interface MockWritableStream {
@@ -27,14 +28,15 @@ export interface FileSyncResult {
 }
 
 /**
- * Normalizes vault filename ensuring .sievevault extension.
+ * Normalizes vault filename ensuring a safe basename with .sievevault extension.
  */
 export function normalizeVaultFilename(filename: string): string {
-  const trimmed = filename.trim();
-  if (trimmed.toLowerCase().endsWith('.sievevault')) {
-    return trimmed;
+  const baseName = filename.trim().replace(/^.*[\\/]/, '');
+  const cleanName = baseName.length > 0 ? baseName : 'sieve_backup';
+  if (cleanName.toLowerCase().endsWith('.sievevault')) {
+    return cleanName;
   }
-  return `${trimmed}.sievevault`;
+  return `${cleanName}.sievevault`;
 }
 
 /**
@@ -51,7 +53,9 @@ export async function syncVaultToLocalDirectory(
   const writable = await fileHandle.createWritable();
 
   try {
-    await writable.write(payload.buffer as ArrayBuffer);
+    // Slice to exact payload bounds so subarray views never leak surrounding buffer bytes
+    const exactBuffer = payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength);
+    await writable.write(exactBuffer as ArrayBuffer);
   } finally {
     await writable.close();
   }
@@ -90,7 +94,8 @@ export async function pickLocalDirectory(): Promise<FileSystemDirectoryHandle | 
  */
 export function triggerBrowserVaultDownload(payload: Uint8Array, filename: string): void {
   const normalizedName = normalizeVaultFilename(filename);
-  const blob = new Blob([payload as unknown as BlobPart], { type: 'application/octet-stream' });
+  const exactBytes = payload.slice();
+  const blob = new Blob([exactBytes], { type: 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
@@ -100,4 +105,3 @@ export function triggerBrowserVaultDownload(payload: Uint8Array, filename: strin
   document.body.removeChild(anchor);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-

@@ -9,6 +9,7 @@
 
 import {
   SieveDatabase,
+  defaultDb,
   type IngestionSessionRecord,
   type PersistedExclusionRecord,
   type HashChunkRecord,
@@ -33,7 +34,6 @@ export interface CandidateNegativeRule {
     adGroup?: string;
   };
 }
-export const CandidateNegativeRule = {};
 
 export interface DeltaResult {
   previouslyExcluded: Array<{
@@ -46,14 +46,17 @@ export interface DeltaResult {
   }>;
   durationMs: number;
 }
-export const DeltaResult = {};
+
+function resolveCampaignId(rule: CandidateNegativeRule, fallbackCampaignId?: string): string {
+  return (rule.campaignId || rule.scope?.campaign || fallbackCampaignId || '').trim();
+}
 
 export async function computeDelta(
   candidates: CandidateNegativeRule[],
   campaignId?: string,
   db?: SieveDatabase
 ): Promise<DeltaResult> {
-  const repo = new HistoryRepository(db!);
+  const repo = new HistoryRepository(db ?? defaultDb);
   return repo.computeDelta(candidates, campaignId);
 }
 
@@ -80,7 +83,7 @@ export class HistoryRepository {
     const now = Date.now();
     const records: PersistedExclusionRecord[] = await Promise.all(
       rules.map(async (r) => {
-        const campaignId = r.campaignId || r.scope?.campaign || '';
+        const campaignId = resolveCampaignId(r);
         const sha256Hash = await computeKeywordHash(r.keyword, r.matchType, campaignId);
         return {
           sha256Hash,
@@ -148,10 +151,13 @@ export class HistoryRepository {
     campaignId?: string
   ): Promise<DeltaResult> {
     const start = performance.now();
+    if (incomingCandidates.length === 0) {
+      return { previouslyExcluded: [], newlyDiscovered: [], durationMs: performance.now() - start };
+    }
 
     const candidateWithHashes = await Promise.all(
       incomingCandidates.map(async (rule) => {
-        const camp = rule.campaignId || campaignId || '';
+        const camp = resolveCampaignId(rule, campaignId);
         const hash = await computeKeywordHash(rule.keyword, rule.matchType, camp);
         return { rule, hash };
       })
@@ -169,9 +175,13 @@ export class HistoryRepository {
 
     const previouslyExcluded: DeltaResult['previouslyExcluded'] = [];
     const newlyDiscovered: DeltaResult['newlyDiscovered'] = [];
+    const seenHashes = new Set<string>();
 
     for (let i = 0; i < candidateWithHashes.length; i++) {
       const item = candidateWithHashes[i];
+      if (seenHashes.has(item.hash)) continue;
+      seenHashes.add(item.hash);
+
       const stored = existingMap.get(item.hash);
       if (stored) {
         previouslyExcluded.push({ rule: item.rule, stored });
@@ -180,12 +190,10 @@ export class HistoryRepository {
       }
     }
 
-    const durationMs = performance.now() - start;
-
     return {
       previouslyExcluded,
       newlyDiscovered,
-      durationMs,
+      durationMs: performance.now() - start,
     };
   }
 }

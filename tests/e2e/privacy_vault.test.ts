@@ -5,13 +5,15 @@
  * 1. AES-GCM-256 encryption roundtrip with PBKDF2 (SHA-256, 100,000 iterations, 96-bit IV)
  * 2. Absolute zero-telemetry network integrity audit
  * 3. Session cryptographic SHA-256 audit proof generation
- * 4. Local File System Access API client-side backup mirroring
- * 5. Direct AWS SigV4 S3 backup synchronization with zero intermediaries
+ * 4. Local File System Access API client-side backup mirroring (.sievevault)
+ * 5. Cross-session SHA-256 deduplication across restored .sievevault backups & absence of S3/cloud sync
  * 6. PrivacyBadgeModal rendering cryptographic proofs and brand integration
  */
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import 'fake-indexeddb/auto';
 import React from 'react';
 import { render, screen, cleanup } from '@testing-library/react';
@@ -33,11 +35,7 @@ import {
   syncVaultToLocalDirectory,
   type MockDirectoryHandle,
 } from '../../src/sync/filesystem.ts';
-import {
-  uploadVaultToS3,
-  computeAwsSigV4Headers,
-  type S3SyncConfig,
-} from '../../src/sync/s3.ts';
+import { HistoryRepository } from '../../src/storage/repositories/history.repo.ts';
 import { PrivacyBadgeModal } from '../../src/components/privacy/PrivacyBadgeModal.tsx';
 import { createSieveDatabase } from '../../src/storage/db.ts';
 
@@ -268,66 +266,97 @@ test('File System Sync: Mirror encrypted .sievevault backups using client-side d
 });
 
 // ---------------------------------------------------------------------------
-// 5. Direct AWS SigV4 Client-Side S3 Backup Synchronization
+// 5. Local-Only Air-Gap: Zero S3 Sync & Cross-Session Vault Deduplication
 // ---------------------------------------------------------------------------
-test('S3 Client Sync: Produces compliant AWS Signature V4 headers and performs direct client upload', async () => {
-  const s3Config: S3SyncConfig = {
-    bucket: 'sieve-audit-vaults',
-    region: 'us-east-1',
-    accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
-    secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
-    prefix: 'backups/client_01',
-  };
+test('Air-Gapped Local Vault Roundtrip: Zero S3 module and cross-session SHA-256 deduplication after .sievevault restore', async () => {
+  const syncFiles = fs.readdirSync(path.resolve(process.cwd(), 'src/sync'));
+  assert.deepStrictEqual(syncFiles, ['filesystem.ts'], 'src/sync must contain only local filesystem sync');
 
-  const payload = new Uint8Array([83, 73, 69, 86, 99, 98, 97]);
-  const filename = 'vault_audit.sievevault';
-  const datetime = '20261104T120000Z';
-
-  // 1. Test canonical SigV4 header generation
-  const headers = await computeAwsSigV4Headers(s3Config, filename, payload, datetime);
-
-  assert.ok(headers['Authorization'], 'Authorization header must be present');
-  assert.ok(
-    headers['Authorization'].startsWith('AWS4-HMAC-SHA256 Credential='),
-    'Authorization header must adhere to AWS4-HMAC-SHA256 standard'
-  );
-  assert.ok(
-    headers['Authorization'].includes('SignedHeaders=host;x-amz-content-sha256;x-amz-date'),
-    'Signed headers must include host, content hash, and date'
-  );
-  assert.strictEqual(headers['x-amz-date'], datetime);
-  assert.strictEqual(headers['host'], `${s3Config.bucket}.s3.${s3Config.region}.amazonaws.com`);
-  assert.strictEqual(headers['Content-Type'], 'application/octet-stream');
-  assert.strictEqual(typeof headers['x-amz-content-sha256'], 'string');
-  assert.strictEqual(headers['x-amz-content-sha256'].length, 64);
-
-  // 2. Test direct client dispatch with mocked global fetch
-  let interceptedUrl = '';
-  let interceptedMethod = '';
-  let interceptedHeaders: any = {};
-  let interceptedBody: any = null;
-
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-    interceptedUrl = input.toString();
-    interceptedMethod = init?.method || 'GET';
-    interceptedHeaders = init?.headers || {};
-    interceptedBody = init?.body;
-    return new Response(null, { status: 200, statusText: 'OK' });
-  };
+  const sourceDb = createSieveDatabase(`test-e2e-source-${Date.now()}`);
+  const restoredDb = createSieveDatabase(`test-e2e-restore-${Date.now()}`);
+  const sourceRepo = new HistoryRepository(sourceDb);
+  const passphrase = 'AirGappedLocalVault!2026';
 
   try {
-    const uploadResult = await uploadVaultToS3(s3Config, payload, filename);
-    assert.strictEqual(uploadResult.success, true);
-    assert.strictEqual(
-      interceptedUrl,
-      `https://${s3Config.bucket}.s3.${s3Config.region}.amazonaws.com/${s3Config.prefix}/${filename}`
+    await sourceRepo.createSession({
+      sessionId: 'vault_session_01',
+      timestamp: Date.now() - 10000,
+      platform: 1,
+      totalSpend: 4200,
+      recordsProcessed: 1500,
+      campaignIds: ['camp-local-1'],
+    });
+
+    await sourceRepo.saveExclusions('vault_session_01', [
+      {
+        keyword: 'free cracked license',
+        matchType: 'exact',
+        formattedRule: '[free cracked license]',
+        confidenceScore: 0.99,
+        marginalWaste: 350,
+        campaignId: 'camp-local-1',
+      },
+    ]);
+
+    const encryptedVault = await exportVaultToBuffer(sourceDb, passphrase);
+    // Use a subarray view to verify offset/length handling in syncVaultToLocalDirectory
+    const padded = new Uint8Array(encryptedVault.byteLength + 8);
+    padded.set(encryptedVault, 4);
+    const slicedView = padded.subarray(4, 4 + encryptedVault.byteLength);
+
+    const persistedChunks: Uint8Array[] = [];
+    const mockDir: MockDirectoryHandle = {
+      getFileHandle: async () => ({
+        createWritable: async () => ({
+          write: async (chunk) => {
+            persistedChunks.push(new Uint8Array(chunk as ArrayBuffer));
+          },
+          close: async () => {},
+        }),
+      }),
+    };
+
+    const syncResult = await syncVaultToLocalDirectory(mockDir, 'local_audit_backup', slicedView);
+    assert.strictEqual(syncResult.success, true);
+    assert.strictEqual(syncResult.filename, 'local_audit_backup.sievevault');
+    assert.strictEqual(syncResult.bytesWritten, encryptedVault.byteLength);
+    assert.strictEqual(persistedChunks.length, 1);
+    const persistedBytes = persistedChunks[0];
+    assert.strictEqual(persistedBytes.byteLength, encryptedVault.byteLength);
+
+    // Restore from local .sievevault bytes into a fresh IndexedDB and run cross-session delta
+    await importVaultFromBuffer(persistedBytes, passphrase, restoredDb);
+    const restoredRepo = new HistoryRepository(restoredDb);
+
+    const delta = await restoredRepo.computeDelta(
+      [
+        {
+          keyword: '  FREE CRACKED LICENSE ',
+          matchType: 'exact',
+          formattedRule: '[free cracked license]',
+          confidenceScore: 0.99,
+          marginalWaste: 350,
+          campaignId: 'camp-local-1',
+        },
+        {
+          keyword: 'salary internship unpaid',
+          matchType: 'broad',
+          formattedRule: 'salary internship unpaid',
+          confidenceScore: 0.94,
+          marginalWaste: 120,
+          campaignId: 'camp-local-1',
+        },
+      ],
+      'camp-local-1'
     );
-    assert.strictEqual(interceptedMethod, 'PUT');
-    assert.ok(interceptedHeaders['Authorization'].startsWith('AWS4-HMAC-SHA256'));
-    assert.deepStrictEqual(new Uint8Array(interceptedBody), payload);
+
+    assert.strictEqual(delta.previouslyExcluded.length, 1, 'Restored .sievevault must deduplicate Session 1 exclusion');
+    assert.strictEqual(delta.previouslyExcluded[0].stored.sessionId, 'vault_session_01');
+    assert.strictEqual(delta.newlyDiscovered.length, 1, 'New term must be classified as newly discovered');
+    assert.strictEqual(delta.newlyDiscovered[0].rule.keyword, 'salary internship unpaid');
   } finally {
-    globalThis.fetch = originalFetch;
+    await sourceDb.delete();
+    await restoredDb.delete();
   }
 });
 
