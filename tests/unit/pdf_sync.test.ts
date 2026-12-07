@@ -31,6 +31,9 @@ import {
   type ExecutiveAnalytics,
 } from '../../src/utils/executiveAnalytics.ts';
 import { SUPPORTED_CURRENCIES, type SupportedCurrency } from '../../src/utils/currency.ts';
+import { Chapter1Summary } from '../../src/reports/pdf/components/Chapter1Summary.tsx';
+import { Chapter2Reallocation } from '../../src/reports/pdf/components/Chapter2Reallocation.tsx';
+import { Chapter3SearchTerms } from '../../src/reports/pdf/components/Chapter3SearchTerms.tsx';
 import type { KPISummary, SieveThresholds } from '../../src/state/useSieveStore.ts';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
 
@@ -232,5 +235,94 @@ describe('Vector PDF Synchronization & Multi-Currency Engine', () => {
 
     const isValidSig = await verifyPdfSignature(pdfBlob);
     assert.strictEqual(isValidSig, true, 'Generated binary must possess valid %PDF- header signature');
+  });
+
+  test('PDF Sync: Cobb-Douglas 1533.12 yield, live $42.19 CPA / 3.23x ROAS, zero-conversion $0.00 / 0.00x, and normalized multi-row aggregation', () => {
+    const collectText = (el: unknown): string => {
+      if (!el) return '';
+      if (typeof el === 'string' || typeof el === 'number') return String(el);
+      if (Array.isArray(el)) return el.map(collectText).join('');
+      if (typeof el !== 'object') return '';
+      const node = el as { type?: unknown; props?: { children?: unknown } };
+      if (typeof node.type === 'function') {
+        try { return collectText((node.type as (p: unknown) => unknown)(node.props)); } catch { return ''; }
+      }
+      return collectText(node.props?.children);
+    };
+
+    const cobbRealloc = calculateReallocationModel({
+      recoveredWaste: 883905.56,
+      marginalCPA: 50,
+      baselineSpend: 5335509.90,
+      baselineConversions: 126461.70,
+      baselineRevenue: 17238801.23,
+    });
+    const cobbKpi: KPISummary = {
+      totalKeywords: 2,
+      totalWaste: 883905.56,
+      collisionCount: 0,
+      avgConfidence: 0.95,
+      exactLockedCount: 0,
+    };
+    const multiRowKeywords: PersistedNegativeKeyword[] = [
+      {
+        id: 'r1', sha256Hash: 'r1', keyword: 'running shoes consumer reports',
+        matchType: 'broad', clicks: 1000, cost: 3000.00, conversions: 0, marginalWaste: 3000.00,
+        confidenceScore: 0.95, hasCollision: false, createdAt: 1,
+      },
+      {
+        id: 'r2', sha256Hash: 'r2', keyword: 'Running Shoes Consumer Reports',
+        matchType: 'phrase', clicks: 309, cost: 1369.01, conversions: 0, marginalWaste: 1369.01,
+        confidenceScore: 0.95, hasCollision: false, createdAt: 2,
+      },
+    ];
+    const cobbAnalytics = computeExecutiveAnalytics(multiRowKeywords, { targetCPA: 50, minClicks: 5 }, cobbKpi, '$');
+
+    const onePagerText = collectText(AuditOnePager({
+      kpi: cobbKpi,
+      reallocation: cobbRealloc,
+      topKeywords: multiRowKeywords,
+      analytics: cobbAnalytics,
+    }));
+    assert.ok(onePagerText.includes('1,533.12'), 'AuditOnePager must render +1,533.12 Cobb-Douglas yield');
+    assert.ok(onePagerText.includes('$42.19'), 'AuditOnePager must render live baseline CPA $42.19');
+    assert.ok(onePagerText.includes('3.23x'), 'AuditOnePager must render live baseline ROAS 3.23x');
+    assert.ok(onePagerText.includes('$4,369.01'), 'AuditOnePager table must aggregate multi-row waste to $4,369.01');
+    assert.ok(onePagerText.includes('1,309'), 'AuditOnePager table must aggregate multi-row clicks to 1,309');
+
+    const ch1Text = collectText(Chapter1Summary({
+      organizationTitle: 'Test', accentColor: '#10b981', kpi: cobbKpi, reallocation: cobbRealloc,
+      analytics: cobbAnalytics, wastePercentage: 16.6,
+    }));
+    assert.ok(ch1Text.includes('+1,533 Conv.'), 'Chapter1Summary must reflect Cobb-Douglas yield');
+
+    const ch2Text = collectText(Chapter2Reallocation({
+      reallocation: cobbRealloc, analytics: cobbAnalytics, currency: '$',
+    }));
+    assert.ok(ch2Text.includes('1,533.12'), 'Chapter2Reallocation must render +1,533.12 Cobb-Douglas yield');
+    assert.ok(ch2Text.includes('$42.19') && ch2Text.includes('3.23x'), 'Chapter2Reallocation must render live baselines');
+
+    const ch3Text = collectText(Chapter3SearchTerms({
+      keywords: multiRowKeywords, analytics: cobbAnalytics, currency: '$',
+    }));
+    assert.ok(ch3Text.includes('$4,369.01') && ch3Text.includes('1,309'), 'Chapter3SearchTerms table must aggregate normalized queries');
+
+    // Zero-conversion dataset renders $0.00 / 0.00x baselines without division-by-zero
+    const zeroConvRealloc = calculateReallocationModel({
+      recoveredWaste: 500,
+      marginalCPA: 50,
+      baselineSpend: 500,
+      baselineConversions: 0,
+      baselineRevenue: 0,
+    });
+    const zeroConvText = collectText(AuditOnePager({
+      kpi: { totalKeywords: 1, totalWaste: 500, collisionCount: 0, avgConfidence: 0.9, exactLockedCount: 0 },
+      reallocation: zeroConvRealloc,
+      topKeywords: multiRowKeywords,
+    }));
+    assert.ok(zeroConvText.includes('$0.00'), 'Zero-conversion baseline CPA must render $0.00');
+    assert.ok(zeroConvText.includes('0.00x'), 'Zero-conversion baseline ROAS must render 0.00x');
+    assert.strictEqual(zeroConvText.includes('NaN'), false);
+    assert.strictEqual(zeroConvText.includes('Infinity'), false);
   });
 });

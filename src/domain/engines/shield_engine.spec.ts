@@ -73,30 +73,54 @@ test('Red Test 2: Given non-converting queries with clicks < minClicks threshold
   assert.equal(rules.length, 0);
 });
 
-test('Red Test 3: Given a high-spend non-converting query that shares intent/tokens with safe-list term, assert EXACT bracket lock directive', () => {
+test('Red Test 3: Given a high-spend non-converting query colliding under Broad/Phrase semantics, assert EXACT bracket lock directive and 0 blocked conversions', () => {
   const engine = new ConversionShieldEngine();
-  const safeTerm: SafeListTerm = {
-    query: 'orbitly' as QueryString,
-    conversions: 5,
-    securedRevenueMicros: 500_000_000n as CurrencyMicros,
-    createdAtMs: Date.now(),
-  };
-  engine.registerSafeListTerms([safeTerm]);
+  const safeTerms: SafeListTerm[] = [
+    {
+      query: 'orbitly' as QueryString,
+      conversions: 5,
+      securedRevenueMicros: 500_000_000n as CurrencyMicros,
+      createdAtMs: Date.now(),
+    },
+    {
+      query: 'orbitly enterprise pro plan' as QueryString,
+      conversions: 12,
+      securedRevenueMicros: 1_200_000_000n as CurrencyMicros,
+      createdAtMs: Date.now(),
+    },
+  ];
+  engine.registerSafeListTerms(safeTerms);
 
-  const collidingTerm = createTerm({
-    rawQuery: 'orbitly cancel subscription' as QueryString,
+  const broadColliding = createTerm({
+    rawQuery: 'plan orbitly' as QueryString,
     clicks: 12 as ClickCount,
     spendMicros: 45_000_000n as CurrencyMicros,
     conversions: 0,
   });
 
-  const rules = engine.emitQualifiedNegativeCandidates([collidingTerm], 10_000_000n as CurrencyMicros);
+  const broadEval = engine.evaluateCollision(broadColliding.rawQuery, 'BROAD');
+  assert.equal(broadEval.verdict, 'EXACT_BRACKET_LOCK');
+  assert.equal(broadEval.recommendedMatchType, 'EXACT');
+  assert.equal(broadEval.convertingQueriesBlockedCount, 0);
+  assert.ok(broadEval.conflictingSafeTerms.includes('orbitly enterprise pro plan' as QueryString));
+
+  const phraseSafe = engine.evaluateCollision(broadColliding.rawQuery, 'PHRASE');
+  assert.equal(phraseSafe.verdict, 'SAFE_EXCLUSION');
+  assert.equal(phraseSafe.recommendedMatchType, 'PHRASE');
+  assert.equal(phraseSafe.convertingQueriesBlockedCount, 0);
+
+  const phraseColliding = createTerm({
+    rawQuery: 'pro plan' as QueryString,
+    clicks: 12 as ClickCount,
+    spendMicros: 45_000_000n as CurrencyMicros,
+    conversions: 0,
+  });
+  const rules = engine.emitQualifiedNegativeCandidates([phraseColliding], 10_000_000n as CurrencyMicros);
   assert.equal(rules.length, 1);
-  const rule = rules[0];
-  assert.equal(rule.recommendedMatchType, 'EXACT');
-  assert.equal(rule.candidateTerm, '[orbitly cancel subscription]');
-  assert.equal(rule.verdict, 'EXACT_BRACKET_LOCK');
-  assert.ok(rule.collidingSafeTerms?.includes('orbitly' as QueryString));
+  assert.equal(rules[0].recommendedMatchType, 'EXACT');
+  assert.equal(rules[0].candidateTerm, '[pro plan]');
+  assert.equal(rules[0].verdict, 'EXACT_BRACKET_LOCK');
+  assert.equal(rules[0].convertingQueriesBlockedCount, 0);
 });
 
 test('Red Test 4: Given an isolated negative token, verify it qualifies as single-token BROAD exclusion', () => {
@@ -133,29 +157,54 @@ test('Red Test 5: Given a 7-word search query, verify engine rejects BROAD match
   assert.equal(rule.verdict, 'SAFE_EXCLUSION');
 });
 
-test('Red Test 6: Collision evaluation and batch collision detection returns correct verdict and conflicting terms', () => {
+test('Red Test 6: Google Ads Broad/Phrase collision parity matches Rust CollisionGuard 1:1 (0 converting queries blocked)', () => {
   const engine = new ConversionShieldEngine();
-  engine.registerSafeListTerms([{
-    query: 'saas platform' as QueryString,
-    conversions: 4,
-    securedRevenueMicros: 200_000_000n as CurrencyMicros,
-    createdAtMs: Date.now(),
-  }]);
+  engine.registerSafeListTerms([
+    { query: 'running shoes' as QueryString, conversions: 719, securedRevenueMicros: 7_190_000_000n as CurrencyMicros, createdAtMs: 1 },
+    { query: 'ultrawide monitor worth it' as QueryString, conversions: 168.5, securedRevenueMicros: 1_685_000_000n as CurrencyMicros, createdAtMs: 1 },
+    { query: 'mechanical keyboard price' as QueryString, conversions: 182, securedRevenueMicros: 1_820_000_000n as CurrencyMicros, createdAtMs: 1 },
+    { query: 'free pdf manual' as QueryString, conversions: 0, securedRevenueMicros: 0n as CurrencyMicros, createdAtMs: 1 },
+  ]);
 
-  const exactEval = engine.evaluateCollision('saas platform' as QueryString);
+  const exactEval = engine.evaluateMatchModeCollision('Running Shoes' as QueryString, 'BROAD_TOKEN_SUBSET');
   assert.equal(exactEval.verdict, 'SAFE_LIST_CONVERSION');
+  assert.equal(exactEval.convertingQueriesBlockedCount, 0);
 
-  const collidingEval = engine.evaluateCollision('best saas platform cracked' as QueryString);
-  assert.equal(collidingEval.verdict, 'EXACT_BRACKET_LOCK');
-  assert.equal(collidingEval.recommendedMatchType, 'EXACT');
+  const broadHit = engine.evaluateMatchModeCollision('worth ultrawide' as QueryString, 'BROAD_TOKEN_SUBSET');
+  assert.equal(broadHit.verdict, 'EXACT_BRACKET_LOCK');
+  assert.equal(broadHit.recommendedMatchType, 'EXACT');
+  assert.equal(broadHit.collisionMatchMode, 'BROAD_TOKEN_SUBSET');
+  assert.equal(broadHit.convertingQueriesBlockedCount, 0);
 
-  const safeEval = engine.evaluateCollision('unrelated junk query' as QueryString);
-  assert.equal(safeEval.verdict, 'SAFE_EXCLUSION');
+  const phraseSafe = engine.evaluateMatchModeCollision('worth ultrawide' as QueryString, 'PHRASE_SUBSTRING');
+  assert.equal(phraseSafe.verdict, 'SAFE_EXCLUSION');
+  assert.equal(phraseSafe.recommendedMatchType, 'PHRASE');
+  assert.equal(phraseSafe.convertingQueriesBlockedCount, 0);
 
-  const batch = engine.evaluateBatchCollisions(['saas platform' as QueryString, 'unrelated junk query' as QueryString]);
-  assert.equal(batch.length, 2);
-  assert.equal(batch[0].verdict, 'SAFE_LIST_CONVERSION');
-  assert.equal(batch[1].verdict, 'SAFE_EXCLUSION');
+  const phraseHit = engine.evaluateMatchModeCollision('keyboard price' as QueryString, 'PHRASE_SUBSTRING');
+  assert.equal(phraseHit.verdict, 'EXACT_BRACKET_LOCK');
+  assert.equal(phraseHit.recommendedMatchType, 'EXACT');
+  assert.equal(phraseHit.collisionMatchMode, 'PHRASE_SUBSTRING');
+  assert.equal(phraseHit.convertingQueriesBlockedCount, 0);
+
+  const zeroConvSafe = engine.evaluateMatchModeCollision('free pdf' as QueryString, 'BROAD_TOKEN_SUBSET');
+  assert.equal(zeroConvSafe.verdict, 'SAFE_EXCLUSION');
+
+  const audit = engine.auditSafeListCollisions([
+    {
+      candidateTerm: 'worth ultrawide' as QueryString,
+      recommendedMatchType: 'BROAD',
+      targetLevel: 'ACCOUNT',
+      marginalWasteMicros: 10_000_000n as CurrencyMicros,
+      confidenceScore: 0.9,
+      verdict: 'SAFE_EXCLUSION',
+      ruleFingerprint: 'fp-1',
+    },
+  ]);
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0].enforcedMatchType, 'EXACT');
+  assert.equal(audit[0].bracketLockedTerm, '[worth ultrawide]');
+  assert.equal(audit[0].convertingQueriesBlockedCount, 0);
 });
 
 test('Red Test 7: Enforces bracket lock fallback and computes deterministic SHA-256 fingerprint', () => {

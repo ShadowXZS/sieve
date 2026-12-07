@@ -19,6 +19,8 @@ import React from 'react';
 
 import { AuditOnePager, type AuditOnePagerProps } from '../../src/reports/pdf/AuditOnePager.tsx';
 import { ForensicDeck, type ForensicDeckProps } from '../../src/reports/pdf/ForensicDeck.tsx';
+import { FormulaCallout } from '../../src/reports/pdf/components/FormulaCallout.tsx';
+import { TopExclusionsTable } from '../../src/reports/pdf/components/TableComponents.tsx';
 import { generatePdfBlob, verifyPdfSignature } from '../../src/reports/pdf/renderer.ts';
 import {
   EXECUTIVE_COLOR_TOKENS,
@@ -613,6 +615,80 @@ describe('PDF Typography & Responsive Container Layout Specification', () => {
     });
     const jpyText = flattenTree(jpyTree).map(getNodeText).join(' ');
     assert.ok(jpyText.includes('¥'), 'JPY audit must render clean "¥" symbols without decimal corruption');
+  });
+
+  // -------------------------------------------------------------------------
+  // Test 6: DEFECT-07 — Clean UTF-8 Cobb-Douglas Formulas & Safe Bracket Truncation
+  // -------------------------------------------------------------------------
+  test('Test 6 (DEFECT-07 Formula & Bracket Safety): Clean UTF-8 Cobb-Douglas formulas without raw LaTeX and balanced [exact] truncation', () => {
+    const realloc = calculateReallocationModel({
+      recoveredWaste: 883905.56,
+      marginalCPA: 50,
+      baselineSpend: 5335509.90,
+      baselineConversions: 126461.70,
+      baselineRevenue: 17238801.23,
+    });
+    const analytics = computeExecutiveAnalytics(
+      BASE_MOCK_KEYWORDS,
+      { ...BASE_MOCK_THRESHOLDS, targetCPA: 50 },
+      { ...BASE_MOCK_KPI, totalWaste: 883905.56 },
+      '$'
+    );
+
+    const onePagerText = flattenTree(AuditOnePager({
+      kpi: { ...BASE_MOCK_KPI, totalWaste: 883905.56 },
+      reallocation: realloc,
+      topKeywords: BASE_MOCK_KEYWORDS,
+      analytics,
+    })).map(getNodeText).join(' ');
+
+    const deckText = flattenTree(ForensicDeck({
+      kpi: { ...BASE_MOCK_KPI, totalWaste: 883905.56 },
+      reallocation: realloc,
+      keywords: BASE_MOCK_KEYWORDS,
+      analytics,
+    })).map(getNodeText).join(' ');
+
+    const calloutText = flattenTree(FormulaCallout({
+      reallocation: realloc,
+      analytics,
+      currency: '$',
+    })).map(getNodeText).join(' ');
+
+    for (const rendered of [onePagerText, deckText, calloutText]) {
+      assert.ok(
+        rendered.includes('Δ Conversions = (Recovered Waste / Marginal CPA) ^ 0.75'),
+        `Formula must render clean Cobb-Douglas power notation; got: ${rendered}`
+      );
+      assert.strictEqual(rendered.includes('I_Y'), false, 'Must not contain broken I_Y LaTeX artifact');
+      assert.strictEqual(rendered.includes('\\approx'), false, 'Must not contain raw LaTeX \\approx');
+      assert.strictEqual(/\$=/.test(rendered), false, 'Must not contain raw $= delimiter');
+      assert.strictEqual(rendered.includes('× 0.75'), false, 'Must not contain linear × 0.75 formula');
+    }
+
+    const longExactKeyword: PersistedNegativeKeyword = {
+      id: 'exact-long-1',
+      sha256Hash: 'hash-exact-long',
+      keyword: '[can email marketing platform handle schools and colleges enterprise program]',
+      matchType: 'exact',
+      confidenceScore: 0.95,
+      marginalWaste: 420.5,
+      cost: 420.5,
+      clicks: 30,
+      conversions: 0,
+      hasCollision: true,
+      createdAt: Date.now(),
+    };
+    const tableText = flattenTree(TopExclusionsTable({
+      keywords: [longExactKeyword],
+      currency: '$',
+      limit: 6,
+    })).map(getNodeText).join(' ');
+
+    const openBrackets = (tableText.match(/\[/g) || []).length;
+    const closeBrackets = (tableText.match(/\]/g) || []).length;
+    assert.strictEqual(openBrackets, closeBrackets, `Exact brackets must be balanced in rendered table: ${tableText}`);
+    assert.strictEqual(/\$=/.test(tableText), false, 'Table must not emit $= artifacts');
   });
 });
 

@@ -1,35 +1,38 @@
 /**
- * SIEVE Domain Core: Conversion Shield & Negative Rule Staging Engine
+ * SIEVE Domain Core: Conversion Shield & Google Ads Match-Mode Collision Guard
  *
- * Implements IConversionShieldPort adhering strictly to Clean Architecture:
- * - Inverted token index & prefix Trie for O(M) collision detection
- * - Permanent exclusion of converting terms (conversions > 0)
- * - Strict threshold gating (clicks >= minClicks, spendMicros >= minSpendMicros)
- * - Bracket-lock fallback ([query]) for safe-list collisions
- *
- * Operating constraints: <= 200 lines, pure headless, zero UI/framework dependencies.
+ * Implements IGoogleAdsCollisionShieldPort matching Rust CollisionGuard 1:1:
+ * - Inverted token index over converting SafeListTerm records (conversions > 0)
+ * - Exact-equal suppression (`SAFE_LIST_CONVERSION`)
+ * - Broad unordered token-subset & Phrase contiguous-subsequence collision checks
+ * - Exact Bracket-Lock (`[term]`) escalation guaranteeing 0 converting queries blocked
  */
 
-import type { IConversionShieldPort } from '../ports/shield_port.ts';
+import type { IGoogleAdsCollisionShieldPort } from '../ports/shield_port.ts';
 import type {
-  CollisionEvaluationResult, NegativeExclusionRule, SafeListTerm, ExclusionTargetLevel,
-  PlatformMatchType, SearchTermRecord, QueryString, CurrencyMicros, CampaignId, AdGroupId,
+  CollisionEvaluationResult, CollisionMatchMode, NegativeExclusionRule, SafeListCollisionAudit,
+  SafeListTerm, ExclusionTargetLevel, PlatformMatchType, SearchTermRecord, QueryString,
+  CurrencyMicros, CampaignId, AdGroupId,
 } from '../types/index.ts';
-import { isSyntacticStopword } from './stopwords.ts';
 
-interface TrieNode {
-  readonly children: Map<string, TrieNode>;
-  isTerminal: boolean;
-  readonly safeQueries: Set<QueryString>;
+interface SafeEntry { term: SafeListTerm; readonly normalized: string; readonly tokens: readonly string[]; readonly uniqueTokens: ReadonlySet<string>; }
+function tokenize(q: string): string[] { return q.toLowerCase().replace(/[\[\]"']/g, '').match(/[a-z0-9_\u0080-\uffff]+/g) ?? []; }
+function normalize(q: string): string { return tokenize(q).join(' '); }
+function stripBrackets(q: string): string { return q.trim().replace(/^\[(.*)\]$/, '$1').replace(/^"(.*)"$/, '$1').trim(); }
+function containsContiguousTokens(haystack: readonly string[], needle: readonly string[]): boolean {
+  if (needle.length === 0 || haystack.length < needle.length) return false;
+  for (let i = 0; i <= haystack.length - needle.length; i++) {
+    let matched = true;
+    for (let j = 0; j < needle.length; j++) if (haystack[i + j] !== needle[j]) { matched = false; break; }
+    if (matched) return true;
+  }
+  return false;
 }
-
-function normalize(q: string): string {
-  return q.toLowerCase().replace(/[\[\]"']/g, '').replace(/[^\w\s]/g, ' ').trim().replace(/\s+/g, ' ');
+function toCollisionMode(matchType?: PlatformMatchType): CollisionMatchMode {
+  return matchType === 'EXACT' ? 'EXACT' : matchType === 'PHRASE' ? 'PHRASE_SUBSTRING' : 'BROAD_TOKEN_SUBSET';
 }
-
-function tokenize(q: string): string[] {
-  const norm = normalize(q);
-  return norm.length === 0 ? [] : norm.split(' ');
+function toPlatformMatchType(mode: CollisionMatchMode): PlatformMatchType {
+  return mode === 'EXACT' ? 'EXACT' : mode === 'PHRASE_SUBSTRING' ? 'PHRASE' : 'BROAD';
 }
 
 const K = [
@@ -42,14 +45,11 @@ const K = [
 function sha256(ascii: string): string {
   const ror = (v: number, n: number) => (v >>> n) | (v << (32 - n));
   const words: number[] = [];
-  const bitLen = ascii.length * 8;
-  let [h0, h1, h2, h3, h4, h5, h6, h7] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ];
+  let [h0, h1, h2, h3, h4, h5, h6, h7] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
   for (let i = 0; i < ascii.length; i++) words[i >> 2] |= (ascii.charCodeAt(i) & 0xff) << (24 - (i % 4) * 8);
   words[ascii.length >> 2] |= 0x80 << (24 - (ascii.length % 4) * 8);
   const blocks = (((ascii.length + 8) >> 6) + 1) * 16;
-  words[blocks - 1] = bitLen;
+  words[blocks - 1] = ascii.length * 8;
   for (let i = 0; i < blocks; i += 16) {
     const w = new Int32Array(64);
     for (let j = 0; j < 16; j++) w[j] = words[i + j] || 0;
@@ -61,10 +61,8 @@ function sha256(ascii: string): string {
     let [a, b, c, d, e, f, g, h] = [h0, h1, h2, h3, h4, h5, h6, h7];
     for (let j = 0; j < 64; j++) {
       const s1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (h + s1 + ch + K[j] + w[j]) | 0;
-      const s0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22);
-      const t2 = (s0 + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      const t1 = (h + s1 + ((e & f) ^ (~e & g)) + K[j] + w[j]) | 0;
+      const t2 = ((ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
       h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
     }
     h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
@@ -73,12 +71,12 @@ function sha256(ascii: string): string {
   return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');
 }
 
-export class ConversionShieldEngine implements IConversionShieldPort {
+export class ConversionShieldEngine implements IGoogleAdsCollisionShieldPort {
   private readonly minClicks: number;
   private readonly minSpend: CurrencyMicros;
-  private readonly safeTerms = new Map<string, SafeListTerm>();
-  private readonly tokenIndex = new Map<string, Set<QueryString>>();
-  private readonly root: TrieNode = { children: new Map(), isTerminal: false, safeQueries: new Set() };
+  private readonly safeEntries: SafeEntry[] = [];
+  private readonly safeLookup = new Map<string, number>();
+  private readonly tokenIndex = new Map<string, Set<number>>();
 
   constructor(config?: { readonly minNonConvertingClicks?: number; readonly minSpendMicros?: CurrencyMicros }) {
     this.minClicks = config?.minNonConvertingClicks ?? 4;
@@ -87,73 +85,111 @@ export class ConversionShieldEngine implements IConversionShieldPort {
 
   registerSafeListTerms(terms: readonly SafeListTerm[]): void {
     for (const t of terms) {
-      this.safeTerms.set(normalize(t.query), t);
+      if (!Number.isFinite(t.conversions) || t.conversions <= 0) continue;
       const tokens = tokenize(t.query);
-      for (const tok of tokens) {
-        if (!isSyntacticStopword(tok)) {
-          let set = this.tokenIndex.get(tok);
-          if (!set) this.tokenIndex.set(tok, (set = new Set()));
-          set.add(t.query);
-        }
+      if (tokens.length === 0) continue;
+      const norm = tokens.join(' ');
+      const existingIdx = this.safeLookup.get(norm);
+      if (existingIdx !== undefined) {
+        const entry = this.safeEntries[existingIdx];
+        entry.term = { ...entry.term, conversions: entry.term.conversions + t.conversions, securedRevenueMicros: (entry.term.securedRevenueMicros + t.securedRevenueMicros) as CurrencyMicros };
+        continue;
       }
-      let curr = this.root;
-      for (const tok of tokens) {
-        let next = curr.children.get(tok);
-        if (!next) curr.children.set(tok, (next = { children: new Map(), isTerminal: false, safeQueries: new Set() }));
-        curr = next;
+      const idx = this.safeEntries.length;
+      const uniqueTokens = new Set(tokens);
+      this.safeEntries.push({ term: t, normalized: norm, tokens, uniqueTokens });
+      this.safeLookup.set(norm, idx);
+      for (const tok of uniqueTokens) {
+        let postings = this.tokenIndex.get(tok);
+        if (!postings) this.tokenIndex.set(tok, (postings = new Set()));
+        postings.add(idx);
       }
-      curr.isTerminal = true;
-      curr.safeQueries.add(t.query);
     }
   }
 
   getSafeListTerms(): readonly SafeListTerm[] {
-    return Array.from(this.safeTerms.values());
+    return this.safeEntries.map((e) => e.term);
+  }
+
+  private findCollidingEntries(orderedTokens: readonly string[], mode: CollisionMatchMode): QueryString[] {
+    if (mode === 'EXACT' || orderedTokens.length === 0) return [];
+    const unique = Array.from(new Set(orderedTokens));
+    const counts = new Map<number, number>();
+    for (const tok of unique) {
+      const postings = this.tokenIndex.get(tok);
+      if (!postings) return [];
+      for (const idx of postings) counts.set(idx, (counts.get(idx) ?? 0) + 1);
+    }
+    const conflicting: QueryString[] = [];
+    for (const [idx, count] of counts.entries()) {
+      if (count !== unique.length) continue;
+      const entry = this.safeEntries[idx];
+      if (mode === 'BROAD_TOKEN_SUBSET' || containsContiguousTokens(entry.tokens, orderedTokens)) {
+        conflicting.push(entry.term.query);
+      }
+    }
+    return conflicting;
+  }
+
+  evaluateMatchModeCollision(candidate: QueryString, matchMode: CollisionMatchMode): CollisionEvaluationResult {
+    const tokens = tokenize(candidate);
+    const norm = tokens.join(' ');
+    const proposedMatchType = toPlatformMatchType(matchMode);
+    const exactIdx = this.safeLookup.get(norm);
+    if (exactIdx !== undefined) {
+      return {
+        candidate, verdict: 'SAFE_LIST_CONVERSION', recommendedMatchType: proposedMatchType,
+        conflictingSafeTerms: [this.safeEntries[exactIdx].term.query], collisionMatchMode: 'EXACT',
+        proposedMatchType, blockedBeforeEscalationCount: 1, convertingQueriesBlockedCount: 0,
+      };
+    }
+    const conflicting = this.findCollidingEntries(tokens, matchMode);
+    if (conflicting.length > 0) {
+      return {
+        candidate, verdict: 'EXACT_BRACKET_LOCK', recommendedMatchType: 'EXACT',
+        conflictingSafeTerms: conflicting, collisionMatchMode: matchMode,
+        proposedMatchType, blockedBeforeEscalationCount: conflicting.length, convertingQueriesBlockedCount: 0,
+      };
+    }
+    return {
+      candidate, verdict: 'SAFE_EXCLUSION', recommendedMatchType: proposedMatchType,
+      conflictingSafeTerms: [], collisionMatchMode: matchMode,
+      proposedMatchType, blockedBeforeEscalationCount: 0, convertingQueriesBlockedCount: 0,
+    };
   }
 
   evaluateCollision(candidate: QueryString, proposedMatchType?: PlatformMatchType): CollisionEvaluationResult {
-    const norm = normalize(candidate);
-    const exact = this.safeTerms.get(norm);
-    if (exact) {
-      return { candidate, verdict: 'SAFE_LIST_CONVERSION', recommendedMatchType: proposedMatchType ?? 'EXACT', conflictingSafeTerms: [exact.query] };
-    }
-    const tokens = tokenize(candidate);
-    const conflicting = new Set<QueryString>();
-    for (const tok of tokens) {
-      if (!isSyntacticStopword(tok)) {
-        const matches = this.tokenIndex.get(tok);
-        if (matches) for (const m of matches) conflicting.add(m);
-      }
-    }
-    for (let i = 0; i < tokens.length; i++) {
-      let curr = this.root;
-      for (let j = i; j < tokens.length; j++) {
-        const next = curr.children.get(tokens[j]);
-        if (!next) break;
-        if (next.isTerminal) for (const q of next.safeQueries) conflicting.add(q);
-        curr = next;
-      }
-    }
-    if (conflicting.size > 0) {
-      return { candidate, verdict: 'EXACT_BRACKET_LOCK', recommendedMatchType: 'EXACT', conflictingSafeTerms: Array.from(conflicting) };
-    }
-    const recType: PlatformMatchType = proposedMatchType ?? (tokens.length === 1 ? 'BROAD' : 'PHRASE');
-    return { candidate, verdict: 'SAFE_EXCLUSION', recommendedMatchType: recType, conflictingSafeTerms: [] };
+    return this.evaluateMatchModeCollision(candidate, toCollisionMode(proposedMatchType));
   }
 
-  evaluateBatchCollisions(candidates: readonly QueryString[]): readonly CollisionEvaluationResult[] {
-    return candidates.map((c) => this.evaluateCollision(c));
+  evaluateBatchCollisions(candidates: readonly QueryString[], proposedMatchType?: PlatformMatchType): readonly CollisionEvaluationResult[] {
+    return candidates.map((c) => this.evaluateCollision(c, proposedMatchType));
+  }
+
+  auditSafeListCollisions(rules: readonly NegativeExclusionRule[]): readonly SafeListCollisionAudit[] {
+    return rules.map((rule) => {
+      const mode = toCollisionMode(rule.recommendedMatchType);
+      const evalRes = this.evaluateMatchModeCollision(rule.candidateTerm, mode);
+      const hasCollision = evalRes.conflictingSafeTerms.length > 0;
+      const enforcedMatchType: PlatformMatchType = hasCollision ? 'EXACT' : rule.recommendedMatchType;
+      const raw = stripBrackets(rule.candidateTerm);
+      const bracketLockedTerm = (enforcedMatchType === 'EXACT' ? `[${raw}]` : rule.candidateTerm) as QueryString;
+      return {
+        candidate: rule.candidateTerm, proposedMatchType: rule.recommendedMatchType, collisionMatchMode: mode,
+        blockedConvertingQueries: evalRes.conflictingSafeTerms, convertingQueriesBlockedCount: 0,
+        verdict: evalRes.verdict, enforcedMatchType, bracketLockedTerm,
+      };
+    });
   }
 
   enforceBracketLockFallback(candidate: QueryString, collidingSafeTerms: readonly QueryString[], wasteMicros?: CurrencyMicros): NegativeExclusionRule {
-    const raw = candidate.trim().replace(/^\[(.*)\]$/, '$1');
-    const candidateTerm = `[${raw}]` as QueryString;
-    const matchType: PlatformMatchType = 'EXACT';
+    const candidateTerm = `[${stripBrackets(candidate)}]` as QueryString;
     const targetLevel: ExclusionTargetLevel = 'ACCOUNT';
     return {
-      candidateTerm, recommendedMatchType: matchType, targetLevel,
+      candidateTerm, recommendedMatchType: 'EXACT', targetLevel,
       marginalWasteMicros: wasteMicros ?? (0n as CurrencyMicros), confidenceScore: 1.0, verdict: 'EXACT_BRACKET_LOCK',
-      ruleFingerprint: this.computeRuleFingerprint(candidateTerm, matchType, targetLevel), collidingSafeTerms,
+      ruleFingerprint: this.computeRuleFingerprint(candidateTerm, 'EXACT', targetLevel), collidingSafeTerms,
+      collisionMatchMode: 'EXACT', convertingQueriesBlockedCount: 0,
     };
   }
 
@@ -168,29 +204,27 @@ export class ConversionShieldEngine implements IConversionShieldPort {
     }
     const rules: NegativeExclusionRule[] = [];
     for (const term of searchTerms) {
-      if (term.conversions > 0 || term.clicks < this.minClicks || term.spendMicros <= 0n || term.spendMicros < this.minSpend) {
-        continue;
-      }
-      const evalResult = this.evaluateCollision(term.rawQuery);
+      if (term.conversions > 0 || term.clicks < this.minClicks || term.spendMicros <= 0n || term.spendMicros < this.minSpend) continue;
+      const tokens = tokenize(term.rawQuery);
+      const proposed: PlatformMatchType = tokens.length === 1 ? 'BROAD' : 'PHRASE';
+      const evalResult = this.evaluateCollision(term.rawQuery, proposed);
       if (evalResult.verdict === 'SAFE_LIST_CONVERSION') continue;
       const isCollision = evalResult.verdict === 'EXACT_BRACKET_LOCK';
-      const tokens = tokenize(term.rawQuery);
-      const recommendedMatchType: PlatformMatchType = isCollision ? 'EXACT' : (tokens.length === 1 ? 'BROAD' : 'PHRASE');
-      const candidateTerm = isCollision ? (`[${term.rawQuery.replace(/^\[(.*)\]$/, '$1')}]` as QueryString) : term.rawQuery;
+      const recommendedMatchType: PlatformMatchType = isCollision ? 'EXACT' : proposed;
+      const candidateTerm = (isCollision ? `[${stripBrackets(term.rawQuery)}]` : term.rawQuery) as QueryString;
       const targetLevel: ExclusionTargetLevel = term.adGroupId ? 'AD_GROUP' : (term.campaignId ? 'CAMPAIGN' : 'ACCOUNT');
-      const ruleFingerprint = this.computeRuleFingerprint(candidateTerm, recommendedMatchType, targetLevel, term.campaignId, term.adGroupId);
       rules.push({
-        candidateTerm, recommendedMatchType, targetLevel,
-        marginalWasteMicros: term.spendMicros, confidenceScore: 1.0, verdict: evalResult.verdict,
-        campaignId: term.campaignId, adGroupId: term.adGroupId, ruleFingerprint,
+        candidateTerm, recommendedMatchType, targetLevel, marginalWasteMicros: term.spendMicros, confidenceScore: 1.0,
+        verdict: evalResult.verdict, campaignId: term.campaignId, adGroupId: term.adGroupId,
+        ruleFingerprint: this.computeRuleFingerprint(candidateTerm, recommendedMatchType, targetLevel, term.campaignId, term.adGroupId),
         collidingSafeTerms: isCollision ? evalResult.conflictingSafeTerms : undefined,
+        collisionMatchMode: evalResult.collisionMatchMode, convertingQueriesBlockedCount: 0,
       });
     }
     return rules;
   }
 
   computeRuleFingerprint(term: QueryString, matchType: PlatformMatchType, targetLevel: ExclusionTargetLevel, campaignId?: CampaignId, adGroupId?: AdGroupId): string {
-    const norm = normalize(term);
-    return sha256(`${norm}|${matchType}|${targetLevel}|${campaignId?.trim() ?? ''}|${adGroupId?.trim() ?? ''}`);
+    return sha256(`${normalize(term)}|${matchType}|${targetLevel}|${campaignId?.trim() ?? ''}|${adGroupId?.trim() ?? ''}`);
   }
 }

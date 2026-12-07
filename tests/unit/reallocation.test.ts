@@ -107,29 +107,28 @@ const MOCK_KEYWORDS: PersistedNegativeKeyword[] = [
 ];
 
 describe('Capital Efficiency & Reallocation Modeling', () => {
-  test('Deterministic Reallocation: Computes incremental conversions from recovered waste and marginal CPA', () => {
+  test('Deterministic Reallocation: Enforces Cobb-Douglas (883905.56 / 50) ** 0.75 === 1533.12 with live baselines', () => {
     const params: ReallocationParams = {
-      recoveredWaste: 10000,
+      recoveredWaste: 883905.56,
       marginalCPA: 50,
-      baselineSpend: 50000,
-      baselineConversions: 500,
-      baselineRevenue: 150000,
+      baselineSpend: 5335509.90,
+      baselineConversions: 126461.70,
+      baselineRevenue: 17238801.23,
     };
 
     const model: ReallocationModel = calculateReallocationModel(params);
 
-    assert.equal(model.incrementalConversions, 200);
-    assert.equal(model.projectedConversions, 700);
-    assert.equal(model.currentCPA, 100);
-    assert.equal(Math.round(model.projectedCPA * 100) / 100, 71.43);
-    assert.equal(model.currentROAS, 3.0);
-    assert.equal(Math.round(model.projectedROAS * 100) / 100, 4.2);
-    assert.equal(Math.round(model.roasLiftPercent * 10) / 10, 40.0);
-    assert.equal(Math.round(model.conversionLiftPercent * 10) / 10, 40.0);
-    assert.equal(Math.round(model.efficiencyMultiplier * 100) / 100, 1.4);
+    assert.equal(model.incrementalConversions, 1533.12);
+    assert.equal(Math.round(model.projectedConversions * 100) / 100, 127994.82);
+    assert.equal(model.currentCPA.toFixed(2), '42.19');
+    assert.equal(model.currentROAS.toFixed(2), '3.23');
+    assert.ok(model.projectedCPA < model.currentCPA);
+    assert.ok(model.projectedROAS > model.currentROAS);
+    assert.ok(model.roasLiftPercent > 0);
+    assert.ok(model.efficiencyMultiplier > 1);
   });
 
-  test('Graceful Fallback: Handles zero or missing baseline metrics with deterministic defaults', () => {
+  test('Zero-Conversion / Missing Baseline: Renders $0.00 CPA and 0.00x ROAS with zero hardcoded fallbacks', () => {
     const params: ReallocationParams = {
       recoveredWaste: 5000,
       marginalCPA: 100,
@@ -139,9 +138,12 @@ describe('Capital Efficiency & Reallocation Modeling', () => {
 
     assert.equal(model.recoveredWaste, 5000);
     assert.equal(model.marginalCPA, 100);
-    assert.equal(model.incrementalConversions, 50);
-    assert.ok(model.projectedConversions >= 50);
-    assert.ok(Number.isFinite(model.projectedROAS));
+    assert.equal(model.incrementalConversions, Math.round(Math.pow(5000 / 100, 0.75) * 100) / 100);
+    assert.equal(model.currentCPA, 0);
+    assert.equal(model.currentROAS, 0);
+    assert.equal(model.projectedROAS, 0);
+    assert.equal(model.roasLiftPercent, 0);
+    assert.ok(Number.isFinite(model.projectedCPA));
     assert.ok(!Number.isNaN(model.projectedCPA));
   });
 

@@ -65,6 +65,7 @@ export function computeExecutiveTiers(
   let rawTotalSpend = 0;
   let totalClicks = 0;
   let totalConversions = 0;
+  let totalRevenue = 0;
   let maxObservedCPC = 0;
   const convertingCPCs: number[] = [];
   const nonConvertingCPCs: number[] = [];
@@ -74,9 +75,12 @@ export function computeExecutiveTiers(
     const cost = typeof k.cost === 'number' && Number.isFinite(k.cost) ? Math.max(0, k.cost) : 0;
     const clicks = typeof k.clicks === 'number' && Number.isFinite(k.clicks) ? Math.max(0, k.clicks) : 0;
     const convs = typeof k.conversions === 'number' && Number.isFinite(k.conversions) ? Math.max(0, k.conversions) : 0;
+    const revRaw = (k as { revenue?: number }).revenue;
+    const rev = typeof revRaw === 'number' && Number.isFinite(revRaw) ? Math.max(0, revRaw) : 0;
     rawTotalSpend += cost;
     totalClicks += clicks;
     totalConversions += convs;
+    totalRevenue += rev;
 
     if (clicks > 0) {
       const cpc = cost / clicks;
@@ -88,7 +92,7 @@ export function computeExecutiveTiers(
     }
   }
 
-  const totalSpend = rawTotalSpend > 0 ? rawTotalSpend : Math.max(totalWaste * 1.5, totalWaste > 0 ? totalWaste + 500 : 0);
+  const totalSpend = rawTotalSpend;
   const empiricalCVR = totalClicks > 0 && totalConversions > 0 ? totalConversions / totalClicks : 0;
   const baselineCVR = empiricalCVR > 0 ? Math.min(0.25, Math.max(0.01, empiricalCVR)) : 0.035;
 
@@ -107,7 +111,7 @@ export function computeExecutiveTiers(
   }
   if (protectedConversions === 0 && collisionCount > 0) protectedConversions = collisionCount;
 
-  let securedRevenue = protectedConversions * (targetCPA * 3);
+  let securedRevenue = totalRevenue > 0 ? totalRevenue : protectedConversions * (targetCPA * 3);
   securedRevenue = currency === '¥' ? Math.round(securedRevenue) : Math.round(securedRevenue * 100) / 100;
 
   // Tier 3: Exploratory Risk
@@ -129,10 +133,6 @@ export function computeExecutiveTiers(
     }
   }
 
-  if (highRiskClicks === 0 && totalWaste > 0 && totalClicks === 0) {
-    highRiskClicks = Math.max(1, Math.round(totalWaste / (optimalBidCeiling || 2.5) * 0.2));
-    highRiskSpend = currency === '¥' ? Math.round(totalWaste * 0.2) : Math.round(totalWaste * 0.2 * 100) / 100;
-  }
   const roundedHighRiskSpend = currency === '¥' ? Math.round(highRiskSpend) : Math.round(highRiskSpend * 100) / 100;
 
   let elasticityZone: 'efficient' | 'diminishing' | 'negative' = 'efficient';
@@ -141,8 +141,14 @@ export function computeExecutiveTiers(
 
   const roundedMaxCPC = currency === '¥' ? Math.round(maxObservedCPC) : Math.round(maxObservedCPC * 100) / 100;
 
-  // Tier 4: Reallocation
-  const reallocation = calculateReallocationModel({ recoveredWaste: totalWaste, marginalCPA: targetCPA });
+  // Tier 4: Reallocation (True Cobb-Douglas & live baselines)
+  const reallocation = calculateReallocationModel({
+    recoveredWaste: totalWaste,
+    marginalCPA: targetCPA,
+    baselineSpend: rawTotalSpend,
+    baselineConversions: totalConversions,
+    baselineRevenue: totalRevenue,
+  });
   const rawAnnualized = totalWaste * 12;
   const annualizedRecovery = currency === '¥' ? Math.round(rawAnnualized) : Math.round(rawAnnualized * 100) / 100;
 

@@ -75,12 +75,12 @@ test('Red Test 2: Classify auction clicks into PROFITABLE, DIMINISHING, and DEAD
   assert.equal(engine.classifyElasticityZone(10_000_000n as CurrencyMicros, optimalCeiling), 'DEAD_ZONE');
 });
 
-test('Red Test 3: Convex reallocation yield damps linear conversion inflation via Cobb-Douglas gamma', () => {
+test('Red Test 3: Convex reallocation yield enforces true Cobb-Douglas exponentiation (883905.56 / 50) ** 0.75 === 1533.12', () => {
   const engine = new EconometricEngine();
-  const recoveredWaste = 2_375_590_850_000n as CurrencyMicros; // $2,375,590.85
+  const recoveredWaste = 883_905_560_000n as CurrencyMicros; // $883,905.56
   const targetCpa = 50_000_000n as CurrencyMicros; // $50.00
-  const baselineSpend = 10_000_000_000_000n as CurrencyMicros;
-  const baselineConversions = 100_000;
+  const baselineSpend = 5_335_509_900_000n as CurrencyMicros;
+  const baselineConversions = 126_461.7;
 
   const yieldModel = engine.computeConvexReallocationYield(
     recoveredWaste,
@@ -90,13 +90,15 @@ test('Red Test 3: Convex reallocation yield damps linear conversion inflation vi
     { gammaDamping: 0.75 }
   );
 
-  assert.equal(yieldModel.incrementalConversions, 35633);
-  assert.notEqual(yieldModel.incrementalConversions, 47511);
-  assert.equal(yieldModel.projectedConversions, 135633);
+  assert.equal(yieldModel.deltaConversions, 1533.12);
+  assert.equal(yieldModel.incrementalConversions, 1533.12);
+  assert.notEqual(yieldModel.incrementalConversions, 13259);
+  assert.equal(yieldModel.projectedConversions, 127994.82);
   assert.equal(yieldModel.elasticityCoefficient, 0.75);
+  assert.equal(yieldModel.reallocationFormula, 'COBB_DOUGLAS_POWER');
 });
 
-test('Red Test 4: Calculate projected account CPA, baseline ROAS, and projected ROAS lift', () => {
+test('Red Test 4: Calculate projected account CPA, baseline ROAS, and projected ROAS lift via Cobb-Douglas power scaling', () => {
   const engine = new EconometricEngine();
   const recoveredWaste = 10_000_000_000n as CurrencyMicros; // $10,000
   const baselineSpend = 100_000_000_000n as CurrencyMicros; // $100,000
@@ -111,11 +113,31 @@ test('Red Test 4: Calculate projected account CPA, baseline ROAS, and projected 
     { gammaDamping: 0.75, annualizationMultiplier: 12 }
   );
 
-  assert.equal(result.incrementalConversions, 150);
-  assert.equal(result.projectedConversions, 1150);
-  assert.equal(result.projectedRoasLift, 0.15);
-  assert.equal(result.efficiencyMultiplier, 1.15);
+  const expectedDelta = Math.round(Math.pow(10000 / 50, 0.75) * 100) / 100; // 53.18
+  assert.equal(result.incrementalConversions, expectedDelta);
+  assert.equal(result.projectedConversions, 1053.18);
+  assert.equal(Math.round(result.projectedRoasLift * 10000) / 10000, 0.0532);
+  assert.equal(Math.round((result.efficiencyMultiplier ?? 1) * 10000) / 10000, 1.0532);
   assert.equal(result.annualizedRecoveryMicros, 120_000_000_000n);
+});
+
+test('Red Test 4b: Live baseline metrics yield $42.19 CPA and 3.23x ROAS with zero hardcoded fallbacks', () => {
+  const engine = new EconometricEngine();
+  const baseline = engine.computeLiveBaselineMetrics([
+    createTerm({ spendMicros: 5_335_509_900_000n as CurrencyMicros, conversions: 126461.7, revenueMicros: 17_238_801_230_000n as CurrencyMicros }),
+  ]);
+
+  assert.equal(baseline.source, 'LIVE_INGESTED_DATA');
+  assert.equal(baseline.totalSpendMicros, 5_335_509_900_000n);
+  assert.ok(Math.abs(baseline.totalConversions - 126461.7) < 0.01);
+  assert.equal(baseline.totalRevenueMicros, 17_238_801_230_000n);
+  assert.equal((Number(baseline.baselineCpaMicros) / 1_000_000).toFixed(2), '42.19');
+  assert.equal(baseline.baselineRoas.toFixed(2), '3.23');
+
+  const emptyBaseline = engine.computeLiveBaselineMetrics([]);
+  assert.equal(emptyBaseline.baselineCpaMicros, 0n);
+  assert.equal(emptyBaseline.baselineRoas, 0);
+  assert.equal(emptyBaseline.totalConversions, 0);
 });
 
 test('Red Test 5: Verify edge cases (0 conversions, 0 spend, Target CPA 0) handle without NaN or panic', () => {

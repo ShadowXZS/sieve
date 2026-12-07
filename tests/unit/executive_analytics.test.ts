@@ -11,14 +11,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import React from 'react';
+import { render, cleanup, act } from '@testing-library/react';
 import {
   calculateOptimalBidCeiling,
   computeExecutiveAnalytics,
+  computeFragmentedLongTail,
 } from '../../src/utils/executiveAnalytics.ts';
-import { calculateMarginalWaste } from '../../src/state/useSieveStore.ts';
+import { calculateMarginalWaste, useSieveStore } from '../../src/state/useSieveStore.ts';
+import { EconometricEngine } from '../../src/domain/engines/econometric_engine.ts';
+import { parseSearchTermReport } from '../../src/adapters/parsers/search_term_parser.ts';
+import { useFileIngestion } from '../../src/hooks/useFileIngestion.ts';
+import { config } from '../../src/config/env.ts';
+import { parseCsvTextToRecords } from '../../src/utils/csvParser.ts';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
 import type { SieveThresholds, KPISummary } from '../../src/state/useSieveStore.ts';
 import { createFinancialFixture, type FinancialTestFixture } from './currency_math.test.ts';
@@ -253,27 +262,56 @@ test('Executive Analytics: Tier 3 (Amber/Orange) Exploratory High-Risk Clicks an
   assert.ok(analytics.exploratoryRisk.formattedOptimalBidCeiling.startsWith('$'));
 });
 
-test('Executive Analytics: Tier 4 (Indigo/Slate) Capital Reallocation Yield and Recovery', () => {
-  const mockKeywords: PersistedNegativeKeyword[] = [];
+test('Executive Analytics: Tier 4 (Indigo/Slate) Capital Reallocation Yield enforces Cobb-Douglas power scaling and live baselines', () => {
+  const mockKeywords: PersistedNegativeKeyword[] = [
+    {
+      sha256Hash: 'kw_conv',
+      keyword: 'enterprise software',
+      matchType: 'exact',
+      confidenceScore: 0.95,
+      marginalWaste: 0,
+      cost: 2000,
+      clicks: 100,
+      conversions: 40,
+      hasCollision: true,
+      createdAt: Date.now(),
+    },
+    {
+      sha256Hash: 'kw_waste',
+      keyword: 'free software',
+      matchType: 'broad',
+      confidenceScore: 0.95,
+      marginalWaste: 883905.56,
+      cost: 883905.56,
+      clicks: 50000,
+      conversions: 0,
+      hasCollision: false,
+      createdAt: Date.now(),
+    },
+  ];
   const kpi: KPISummary = {
-    totalKeywords: 5,
-    totalWaste: 1000,
-    collisionCount: 0,
-    avgConfidence: 0.9,
-    exactLockedCount: 0,
+    totalKeywords: 2,
+    totalWaste: 883905.56,
+    collisionCount: 1,
+    avgConfidence: 0.95,
+    exactLockedCount: 1,
   };
 
   const analytics = computeExecutiveAnalytics(mockKeywords, { ...DEFAULT_THRESHOLDS, targetCPA: 50 }, kpi, '$');
 
-  assert.strictEqual(analytics.reallocationYield.incrementalConversions, 20);
-  assert.strictEqual(analytics.reallocationYield.annualizedRecovery, 12000);
-  assert.strictEqual(analytics.reallocationYield.formattedAnnualizedRecovery, '$12,000.00');
-  assert.ok(analytics.reallocationYield.roasLiftPercent > 0);
+  assert.strictEqual(analytics.reallocationYield.incrementalConversions, 1533.12);
+  assert.strictEqual(analytics.reallocationYield.annualizedRecovery, 883905.56 * 12);
 
   // Test JPY zero-decimal rounding
-  const analyticsJPY = computeExecutiveAnalytics(mockKeywords, { ...DEFAULT_THRESHOLDS, targetCPA: 5000 }, { ...kpi, totalWaste: 10000 }, '¥');
+  const analyticsJPY = computeExecutiveAnalytics(
+    [],
+    { ...DEFAULT_THRESHOLDS, targetCPA: 5000 },
+    { ...kpi, totalWaste: 10000 },
+    '¥'
+  );
   assert.strictEqual(analyticsJPY.reallocationYield.annualizedRecovery, 120000);
   assert.strictEqual(analyticsJPY.reallocationYield.formattedAnnualizedRecovery, '¥120,000');
+  assert.strictEqual(analyticsJPY.reallocationYield.roasLiftPercent, 0);
 });
 
 test('Executive Analytics: Spend Waterfall Breakdown cleanly partitions total account spend', () => {
@@ -440,4 +478,159 @@ test('WASM stats_calculate_cpa_drag division-by-zero protection -> returns 0.0 w
   } finally {
     exports.deallocate_buffer(targetCpaPtr, 4);
   }
+});
+
+// ============================================================================
+// 6. DEFECT-02 / DEFECT-05 / DEFECT-06 / Store & Ingestion Parity
+// ============================================================================
+
+test('DEFECT-06: computeFragmentedLongTail masks syntactic stopwords ("to", "how", "get") while preserving macro totals', () => {
+  const kw = (keyword: string, clicks: number, cost: number): PersistedNegativeKeyword => ({
+    sha256Hash: keyword,
+    keyword,
+    matchType: 'broad',
+    confidenceScore: 0.9,
+    marginalWaste: cost,
+    cost,
+    clicks,
+    conversions: 0,
+    hasCollision: false,
+    createdAt: 1,
+  });
+
+  const result = computeFragmentedLongTail(
+    [
+      kw('how to get free manual', 1, 1.5),
+      kw('how to get free pdf for the desk', 2, 2.5),
+      kw('to the', 1, 1.0),
+    ],
+    50,
+    '$'
+  );
+
+  assert.strictEqual(result.total_long_tail_queries, 3);
+  assert.strictEqual(result.total_long_tail_clicks, 4);
+  assert.strictEqual(result.total_long_tail_waste, 5.0);
+  for (const sw of ['to', 'how', 'get', 'for', 'the']) {
+    assert.strictEqual(
+      result.root_tokens.some((r) => r.token === sw),
+      false,
+      `Stopword "${sw}" must never appear as a long-tail bleed root`
+    );
+  }
+  const freeRoot = result.root_tokens.find((r) => r.token === 'free');
+  assert.ok(freeRoot, 'Non-stopword "free" must be preserved');
+  assert.strictEqual(freeRoot.query_count, 2);
+  assert.strictEqual(freeRoot.waste, 4.0);
+});
+
+test('DEFECT-05 & Store Hydration: Normalized query aggregation sums 47 rows of "running shoes consumer reports" to $4,369.01 and raw-first hydration preserves all rows', () => {
+  const csvPath = path.resolve(process.cwd(), 'tests/google_ads_search_terms_100k.csv');
+  const csvText = fsSync.readFileSync(csvPath, 'utf8');
+  const parsed = parseCsvTextToRecords(csvText, 50);
+
+  useSieveStore.getState().reset();
+  useSieveStore.getState().handleParseSuccess({ records: parsed.records, currency: parsed.currency });
+
+  const state = useSieveStore.getState();
+  assert.strictEqual(state.filteredKeywords.length, state.records.length, 'handleParseSuccess must set filteredKeywords = raw');
+  assert.strictEqual(state.lifecycle.status, 'SUCCESS');
+
+  const top = state.getTopExclusions(500);
+  const rscr = top.find((k) => k.keyword.toLowerCase() === 'running shoes consumer reports');
+  assert.ok(rscr, 'running shoes consumer reports must appear in aggregated top exclusions');
+  assert.strictEqual(rscr.occurrenceCount, 47);
+  assert.strictEqual(rscr.clicks, 1309);
+  assert.strictEqual(rscr.marginalWaste, 4369.01);
+
+  // Activating threshold filtering deterministically narrows filteredKeywords
+  useSieveStore.getState().updateThresholds({ confidenceScore: 0.95, maxMarginalWaste: 200 });
+  assert.ok(
+    useSieveStore.getState().filteredKeywords.length < state.records.length,
+    'updateThresholds must activate threshold filtering deterministically'
+  );
+});
+
+test('Store Reallocation: getReallocationYield computes Cobb-Douglas 1533.12 on $883,905.56 waste without 100_000 fallback', () => {
+  useSieveStore.getState().reset();
+  useSieveStore.getState().updateThresholds({ maxMarginalWaste: 2_000_000, targetCPA: 50, confidenceScore: 0.5 });
+  useSieveStore.getState().handleParseSuccess({
+    records: [
+      {
+        sha256Hash: 'w1',
+        keyword: 'waste query',
+        matchType: 'broad',
+        confidenceScore: 0.95,
+        marginalWaste: 883905.56,
+        cost: 883905.56,
+        clicks: 20000,
+        conversions: 0,
+        hasCollision: false,
+        createdAt: 1,
+      },
+    ],
+  });
+
+  const yieldModel = useSieveStore.getState().getReallocationYield();
+  assert.strictEqual(yieldModel.incrementalConversions, 1533.12);
+  assert.strictEqual(yieldModel.baselineConversions, 0);
+  assert.strictEqual(yieldModel.reallocationFormula, 'COBB_DOUGLAS_POWER');
+});
+
+test('DEFECT-03: EconometricEngine live baseline metrics on 100k CSV yield $42.19 CPA and 3.23x ROAS', () => {
+  const csvPath = path.resolve(process.cwd(), 'tests/google_ads_search_terms_100k.csv');
+  const records = parseSearchTermReport(fsSync.readFileSync(csvPath, 'utf8'));
+  const baseline = new EconometricEngine().computeLiveBaselineMetrics(records);
+  assert.strictEqual(baseline.source, 'LIVE_INGESTED_DATA');
+  assert.strictEqual(baseline.totalSpendMicros, 5_335_509_900_000n);
+  assert.ok(Math.abs(baseline.totalConversions - 126461.7) < 0.01);
+  assert.strictEqual(baseline.totalRevenueMicros, 17_238_801_230_000n);
+  assert.strictEqual((Number(baseline.baselineCpaMicros) / 1_000_000).toFixed(2), '42.19');
+  assert.strictEqual(baseline.baselineRoas.toFixed(2), '3.23');
+});
+
+test('Payload Ceiling: useFileIngestion rejects oversized file (> config.maxIngestMb) transitioning to FAILURE before slicing', async () => {
+  cleanup();
+  useSieveStore.getState().reset();
+
+  let sliceCalled = false;
+  let workerCalled = false;
+  let hookRef: ReturnType<typeof useFileIngestion> | null = null;
+
+  const Harness: React.FC = () => {
+    hookRef = useFileIngestion({
+      workerPool: {
+        executeChunk: async () => {
+          workerCalled = true;
+          return { keywords: [] };
+        },
+      },
+    });
+    return null;
+  };
+
+  render(React.createElement(Harness));
+  assert.ok(hookRef);
+
+  const oversizedFile = new File(['a,b,c\n1,2,3\n'], 'huge.csv', { type: 'text/csv' });
+  Object.defineProperty(oversizedFile, 'size', { value: (config.maxIngestMb + 1) * 1024 * 1024 });
+  oversizedFile.slice = () => {
+    sliceCalled = true;
+    throw new Error('slice must not be called on oversized file');
+  };
+
+  await act(async () => {
+    await hookRef!.handleDrop({
+      preventDefault: () => {},
+      stopPropagation: () => {},
+      dataTransfer: { files: [oversizedFile] },
+    } as unknown as React.DragEvent<HTMLDivElement>);
+  });
+
+  assert.strictEqual(sliceCalled, false, 'Must reject before slicing file');
+  assert.strictEqual(workerCalled, false, 'Must not dispatch to worker pool');
+  const storeState = useSieveStore.getState();
+  assert.strictEqual(storeState.lifecycle.status, 'FAILURE');
+  assert.strictEqual(storeState.isIngesting, false);
+  assert.ok(storeState.errorMessage?.includes(String(config.maxIngestMb)));
 });
