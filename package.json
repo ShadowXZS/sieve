@@ -5,14 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "wasm-pack build --target web crates/sieve_core && cp crates/sieve_core/pkg/sieve_core_bg.wasm Public/sieve_core_bg.wasm && tsc --noEmit && vite build",
+    "build": "pnpm run build:wasm && tsc --noEmit && vite build",
     "preview": "vite preview",
-    "build:wasm": "wasm-pack build --target web crates/sieve_core && cp crates/sieve_core/pkg/sieve_core_bg.wasm Public/sieve_core_bg.wasm",
+    "build:wasm": "wasm-pack build --target web crates/sieve_core -- --offline && cp crates/sieve_core/pkg/sieve_core_bg.wasm Public/sieve_core_bg.wasm",
     "test:rs": "cargo test --offline -p sieve_core",
-    "test:wasm": "node --import tsx --test tests/wasm/*.test.ts",
+    "test:wasm": "node --import tsx --test tests/wasm_bridge.test.mjs tests/wasm/*.test.ts",
     "test:unit": "node --import tsx --import ./tests/setup.ts --test tests/unit/*.test.ts",
     "test:components": "node --import tsx --import ./tests/setup.ts --test tests/components/*.test.tsx",
-    "test": "npm run build:wasm && npm run test:rs && node --input-type=module -e \"import { spawnSync } from 'node:child_process'; const args = process.argv.slice(1).filter(a => a !== 'run'); process.exit(spawnSync(process.execPath, ['scripts/test-runner.mjs', ...args], { stdio: 'inherit' }).status ?? 0);\"",
+    "test": "pnpm run build:wasm && pnpm run test:rs && node --input-type=module -e \"import { spawnSync } from 'node:child_process'; const args = process.argv.slice(1).filter(a => a !== 'run'); process.exit(spawnSync(process.execPath, ['scripts/test-runner.mjs', ...args], { stdio: 'inherit' }).status ?? 0);\"",
     "lint": "eslint src/",
     "lint:boundaries": "eslint src/",
     "verify": "pnpm tsc --noEmit && pnpm lint && pnpm test run"

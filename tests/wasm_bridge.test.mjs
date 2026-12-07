@@ -5,16 +5,48 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const wasmPath = path.resolve(__dirname, "../target/wasm32-unknown-unknown/release/sieve_core.wasm");
+const canonicalWasmPath = path.resolve(__dirname, "../Public/sieve_core_bg.wasm");
+const pkgWasmPath = path.resolve(__dirname, "../crates/sieve_core/pkg/sieve_core_bg.wasm");
+
+async function readWasmBuffer() {
+  for (const candidate of [canonicalWasmPath, pkgWasmPath]) {
+    try {
+      return await fs.readFile(candidate);
+    } catch {
+      // Fallback to next candidate if unavailable
+    }
+  }
+  throw new Error(`WASM binary not found at ${canonicalWasmPath} or ${pkgWasmPath}`);
+}
 
 /**
- * Loads and instantiates the release sieve_core.wasm module.
+ * Loads and instantiates the canonical sieve_core_bg.wasm module.
  */
 async function loadWasmModule() {
-  const wasmBuffer = await fs.readFile(wasmPath);
-  const wasmModule = await WebAssembly.compile(wasmBuffer);
-  const instance = await WebAssembly.instantiate(wasmModule, {});
-  return { instance, memory: instance.exports.memory, exports: instance.exports };
+  const wasmBuffer = await readWasmBuffer();
+  const wasmModule = await WebAssembly.compile(new Uint8Array(wasmBuffer));
+  const exports = {};
+  const imports = {
+    "./sieve_core_bg.js": {
+      __wbindgen_init_externref_table: function () {
+        if (exports.__wbindgen_externrefs) {
+          exports.__wbindgen_externrefs.set(0, undefined);
+          exports.__wbindgen_externrefs.set(1024, undefined);
+          exports.__wbindgen_externrefs.set(1025, null);
+          exports.__wbindgen_externrefs.set(1026, true);
+          exports.__wbindgen_externrefs.set(1027, false);
+        }
+      },
+    },
+    wbg: {},
+    env: {},
+  };
+  const instance = await WebAssembly.instantiate(wasmModule, imports);
+  Object.assign(exports, instance.exports);
+  if (typeof exports.__wbindgen_start === "function") {
+    exports.__wbindgen_start();
+  }
+  return { instance, memory: exports.memory, exports };
 }
 
 test("WASM Memory Allocator Contract: alloc and dealloc", async () => {

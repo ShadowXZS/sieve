@@ -23,6 +23,7 @@ SIEVE is engineered under the strict principles of **Clean Architecture** (Rober
   │ (Analytics: DuckDB-Wasm, Arrow bridge; Storage: Dexie; Crypto: PII scrubber, hash; Utils)
   ▼
 [Domain Core (Enterprise Business Rules)]
+  ├── Engines (Pure Policy): src/domain/engines/* (NgramTokenizerEngine, MatchDilutionEngine, ConversionShieldEngine, EconometricEngine)
   ├── Ports (Contracts): src/domain/ports/* (INgramTokenizerPort, IMatchDilutionPort, etc.)
   └── Types (Entities/Value Objects): src/domain/types/* (CurrencyMicros, SearchTermRecord, etc.)
 ```
@@ -40,10 +41,16 @@ SIEVE is engineered under the strict principles of **Clean Architecture** (Rober
    - Implement inbound/outbound ports (`src/domain/ports/*`).
    - Bridge DuckDB-Wasm, Apache Arrow IPC, WebAssembly linear memory, and Dexie IndexedDB.
    - May import Domain Core (`types`, `ports`). Must NEVER import Presentation or Application state.
-4. **Domain Core (`src/domain/types/`, `src/domain/ports/`)**:
+4. **Domain Core (`src/domain/types/`, `src/domain/ports/`, `src/domain/engines/`)**:
    - Inbound and outbound contracts: `INgramTokenizerPort`, `IMatchDilutionPort`, `IConversionShieldPort`, `IEconometricEnginePort`, `IAnalyticalDatabasePort`.
-   - **Dependency Invariant**: `src/domain/ports/*` depends ONLY on `src/domain/types/*`.
-   - FORBIDDEN in Domain: React, DOM, DuckDB, Apache Arrow concrete classes, or browser I/O drivers.
+   - Pure domain engines: `NgramTokenizerEngine`, `MatchDilutionEngine`, `ConversionShieldEngine`, `EconometricEngine`, `stopwords`.
+   - **Dependency Invariant**: `src/domain/types/*` has zero external dependencies; `src/domain/ports/*` depends ONLY on `src/domain/types/*`; `src/domain/engines/*` depends ONLY on `src/domain/ports/*`, `src/domain/types/*`, and sibling domain modules.
+   - FORBIDDEN in Domain: React (`react`, `react-dom`), state/I/O packages (`zustand`, `dexie`, `@duckdb/*`, `apache-arrow`), DOM/browser globals (`window`, `document`, `indexedDB`, `localStorage`, `sessionStorage`), and outer application layers (`src/components/**`, `src/workers/**`, `src/analytics/**`, `src/storage/**`, `src/state/**`).
+   - Enforced statically via `eslint.config.js` boundary rules and `max-lines` (250 LOC ceiling).
+
+### Canonical WASM Artifact Contract
+- **`Public/sieve_core_bg.wasm`** is the single canonical compiled Rust WebAssembly artifact produced by `pnpm run build:wasm` (copied from `crates/sieve_core/pkg/sieve_core_bg.wasm`).
+- Runtime loaders and WASM verification suites (`tests/wasm_bridge.test.mjs`, `tests/wasm/*.test.ts`) resolve `Public/sieve_core_bg.wasm` deterministically offline, falling back to `crates/sieve_core/pkg/sieve_core_bg.wasm` only if freshly built prior to copy.
 
 ---
 

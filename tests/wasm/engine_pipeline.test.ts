@@ -5,16 +5,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-// Attempt to locate wasm binary (from wasm-pack pkg or cargo release target)
+// Canonical WASM artifact in Public/, with fallback to freshly built wasm-pack output
+const canonicalWasmPath = path.resolve(__dirname, "../../Public/sieve_core_bg.wasm");
 const pkgWasmPath = path.resolve(__dirname, "../../crates/sieve_core/pkg/sieve_core_bg.wasm");
-const targetWasmPath = path.resolve(__dirname, "../../target/wasm32-unknown-unknown/release/sieve_core.wasm");
 
 async function loadWasm() {
   let wasmBuffer: Buffer;
   try {
-    wasmBuffer = await fs.readFile(pkgWasmPath);
+    wasmBuffer = await fs.readFile(canonicalWasmPath);
   } catch {
-    wasmBuffer = await fs.readFile(targetWasmPath);
+    wasmBuffer = await fs.readFile(pkgWasmPath);
   }
   const wasmModule = await WebAssembly.compile(new Uint8Array(wasmBuffer));
   const exports: Record<string, any> = {};

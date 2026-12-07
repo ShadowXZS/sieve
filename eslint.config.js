@@ -1,5 +1,74 @@
 import tseslint from 'typescript-eslint';
 
+const DOMAIN_FORBIDDEN_PATHS = [
+  { name: 'react', message: 'Architectural Boundary Violation: Domain Core must never import React.' },
+  { name: 'react-dom', message: 'Architectural Boundary Violation: Domain Core must never import React DOM.' },
+  { name: 'react-dom/client', message: 'Architectural Boundary Violation: Domain Core must never import React DOM.' },
+  { name: 'react/jsx-runtime', message: 'Architectural Boundary Violation: Domain Core must never import React JSX runtime.' },
+  { name: 'zustand', message: 'Architectural Boundary Violation: Domain Core must never import Zustand.' },
+  { name: 'dexie', message: 'Architectural Boundary Violation: Domain Core must never import Dexie.' },
+  { name: 'apache-arrow', message: 'Architectural Boundary Violation: Domain Core must never import Apache Arrow.' },
+  { name: 'window', message: 'Architectural Boundary Violation: Domain Core cannot import window.' },
+  { name: 'document', message: 'Architectural Boundary Violation: Domain Core cannot import document.' },
+];
+
+const DOMAIN_FORBIDDEN_PATTERNS = [
+  {
+    group: [
+      'react',
+      'react/**',
+      'react-dom',
+      'react-dom/**',
+      'zustand',
+      'zustand/**',
+      'dexie',
+      'dexie/**',
+      '@duckdb/*',
+      '@duckdb/**',
+      'apache-arrow',
+      'apache-arrow/**',
+      '@react-pdf/*',
+      '@react-pdf/**',
+      '@tanstack/*',
+      '@tanstack/**',
+      'lucide-react',
+      'lucide-react/**',
+      '**/components',
+      '**/components/**',
+      '**/workers',
+      '**/workers/**',
+      '**/analytics',
+      '**/analytics/**',
+      '**/storage',
+      '**/storage/**',
+      '**/state',
+      '**/state/**',
+      '**/sync',
+      '**/sync/**',
+      '**/reports',
+      '**/reports/**',
+      '**/adapters',
+      '**/adapters/**',
+      'src/components/**',
+      'src/workers/**',
+      'src/analytics/**',
+      'node:fs',
+      'node:fs/**',
+      'node:http',
+      'node:https',
+      'node:net',
+      'node:child_process',
+    ],
+    message:
+      'Architectural Boundary Violation: Domain Core cannot import UI frameworks, DOM/I/O drivers, workers, analytics, or presentation layers.',
+  },
+];
+
+const DOM_GLOBAL_SYNTAX = ['window', 'document', 'indexedDB', 'localStorage', 'sessionStorage'].map((name) => ({
+  selector: `Identifier[name="${name}"]`,
+  message: `Architectural Boundary Violation: Pure domain modules cannot access browser/DOM global "${name}".`,
+}));
+
 export default tseslint.config(
   {
     ignores: [
@@ -67,54 +136,32 @@ export default tseslint.config(
       'max-lines': 'off',
     },
   },
-  // Boundary Rule 1: src/types/ cannot import from components, workers, analytics, or React
+  // Boundary Rule 1: Domain types & ports cannot import UI frameworks, state/I/O drivers, workers, analytics, or components
   {
-    files: ['src/types/**/*.{ts,tsx}'],
+    files: ['src/domain/types/**/*.{ts,tsx}', 'src/domain/ports/**/*.{ts,tsx}'],
     rules: {
       'no-restricted-imports': [
         'error',
         {
-          paths: [
-            {
-              name: 'react',
-              message: 'Architectural Boundary Violation: Domain types must never import React.',
-            },
-            {
-              name: 'react-dom',
-              message: 'Architectural Boundary Violation: Domain types must never import React DOM.',
-            },
-            {
-              name: 'react-dom/client',
-              message: 'Architectural Boundary Violation: Domain types must never import React DOM.',
-            },
-            {
-              name: 'react/jsx-runtime',
-              message: 'Architectural Boundary Violation: Domain types must never import React JSX runtime.',
-            },
-          ],
-          patterns: [
-            {
-              group: [
-                'react',
-                'react/*',
-                '**/components/**',
-                '**/components/*',
-                '../components/**',
-                '../components/*',
-                '**/workers/**',
-                '**/workers/*',
-                '../workers/**',
-                '../workers/*',
-                '**/analytics/**',
-                '**/analytics/*',
-                '../analytics/**',
-                '../analytics/*',
-              ],
-              message: 'Architectural Boundary Violation: Domain types cannot import from presentation (components), workers, analytics, or React.',
-            },
-          ],
+          paths: DOMAIN_FORBIDDEN_PATHS,
+          patterns: DOMAIN_FORBIDDEN_PATTERNS,
         },
       ],
+      'no-restricted-syntax': ['error', ...DOM_GLOBAL_SYNTAX],
+    },
+  },
+  // Boundary Rule 1b: Pure domain engines cannot import UI frameworks, DOM globals, or I/O drivers
+  {
+    files: ['src/domain/engines/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: DOMAIN_FORBIDDEN_PATHS,
+          patterns: DOMAIN_FORBIDDEN_PATTERNS,
+        },
+      ],
+      'no-restricted-syntax': ['error', ...DOM_GLOBAL_SYNTAX],
     },
   },
   // Boundary Rule 2: src/workers/ cannot import window, document, or React modules
@@ -125,37 +172,15 @@ export default tseslint.config(
         'error',
         {
           paths: [
-            {
-              name: 'react',
-              message: 'Architectural Boundary Violation: Workers cannot import React modules.',
-            },
-            {
-              name: 'react-dom',
-              message: 'Architectural Boundary Violation: Workers cannot import React DOM.',
-            },
-            {
-              name: 'react-dom/client',
-              message: 'Architectural Boundary Violation: Workers cannot import React DOM.',
-            },
-            {
-              name: 'window',
-              message: 'Architectural Boundary Violation: Workers cannot import window.',
-            },
-            {
-              name: 'document',
-              message: 'Architectural Boundary Violation: Workers cannot import document.',
-            },
+            { name: 'react', message: 'Architectural Boundary Violation: Workers cannot import React modules.' },
+            { name: 'react-dom', message: 'Architectural Boundary Violation: Workers cannot import React DOM.' },
+            { name: 'react-dom/client', message: 'Architectural Boundary Violation: Workers cannot import React DOM.' },
+            { name: 'window', message: 'Architectural Boundary Violation: Workers cannot import window.' },
+            { name: 'document', message: 'Architectural Boundary Violation: Workers cannot import document.' },
           ],
           patterns: [
             {
-              group: [
-                'react',
-                'react/*',
-                '**/components/**',
-                '**/components/*',
-                '../components/**',
-                '../components/*',
-              ],
+              group: ['react', 'react/*', '**/components/**', '**/components/*', '../components/**', '../components/*'],
               message: 'Architectural Boundary Violation: Workers cannot import React modules or UI components.',
             },
           ],
@@ -174,34 +199,20 @@ export default tseslint.config(
       ],
     },
   },
-  // Boundary Rule 3: Domain layer (src/utils/, src/formatters/, src/presets/) cannot import presentation components or UI frameworks
+  // Boundary Rule 3: Domain/utility layer cannot import presentation components or UI frameworks
   {
-    files: [
-      'src/utils/**/*.{ts,tsx}',
-      'src/formatters/**/*.{ts,tsx}',
-      'src/presets/**/*.{ts,tsx}',
-    ],
+    files: ['src/utils/**/*.{ts,tsx}', 'src/formatters/**/*.{ts,tsx}', 'src/presets/**/*.{ts,tsx}'],
     rules: {
       'no-restricted-imports': [
         'error',
         {
           paths: [
-            {
-              name: 'react',
-              message: 'Architectural Boundary Violation: Domain logic cannot import React.',
-            },
-            {
-              name: 'react-dom',
-              message: 'Architectural Boundary Violation: Domain logic cannot import React DOM.',
-            },
+            { name: 'react', message: 'Architectural Boundary Violation: Domain logic cannot import React.' },
+            { name: 'react-dom', message: 'Architectural Boundary Violation: Domain logic cannot import React DOM.' },
           ],
           patterns: [
             {
-              group: [
-                '**/components/**',
-                '../components/**',
-                '../../components/**',
-              ],
+              group: ['**/components/**', '../components/**', '../../components/**'],
               message: 'Architectural Boundary Violation: Domain logic cannot depend on Presentation components.',
             },
           ],
