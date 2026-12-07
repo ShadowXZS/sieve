@@ -27,12 +27,18 @@ pub use engine::{
     FragmentedLongTailAggregator, LongTailRootAggregate, MetricAggregate, NGramAggregator,
     RadixTrie, SieveEngine, StreamingChunkFeeder,
 };
+pub use guard::collision::{CollisionEvaluation, NegativeMatchMode};
 pub use guard::{CollisionGuard, MatchTypeDilutionGuard, SafeListIndex};
 pub use linguistics::{cluster_tokens, damerau_levenshtein, export_clusters_json, phonetic_code};
 pub use matrix::evaluate_combinatorial_variations;
+pub use schema::detector::{parse_clicks_u64, parse_localized_micros, MICROS_PER_UNIT};
 pub use schema::{
     detect_currency, detect_platform_schema, parse_localized_number, CurrencySymbol,
     PlatformSchema, SchemaMapping,
+};
+pub use stats::cpa_drag::{calculate_cpa_drag_micros, calculate_reallocation_yield};
+pub use stats::elasticity::{
+    calculate_cpc_elasticity_micros, calculate_median_micros, CpcElasticityMicrosResult,
 };
 pub use stats::{beta_cdf, calculate_beta_posterior, calculate_cpa_drag, calculate_wilson_score};
 pub use tokenizer::tokenize_ngrams;
@@ -213,6 +219,47 @@ pub extern "C" fn engine_get_reporting_gap(
 
 #[no_mangle]
 #[wasm_bindgen]
+pub extern "C" fn engine_get_reporting_gap_micros(
+    ptr: *mut SieveEngine,
+    gap_out_ptr: *mut i64,
+) -> i32 {
+    let engine = match unsafe { ptr.as_mut() } {
+        Some(e) => e,
+        None => return -1,
+    };
+    if gap_out_ptr.is_null() {
+        return -1;
+    }
+    let mut gap = [0i64; 6];
+    engine.write_reporting_gap_micros(&mut gap);
+    unsafe {
+        for (i, &val) in gap.iter().enumerate() {
+            *gap_out_ptr.add(i) = val;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+#[wasm_bindgen]
+pub extern "C" fn engine_get_raw_rows_evaluated(ptr: *const SieveEngine) -> u64 {
+    match unsafe { ptr.as_ref() } {
+        Some(e) => e.raw_rows_evaluated(),
+        None => 0,
+    }
+}
+
+#[no_mangle]
+#[wasm_bindgen]
+pub extern "C" fn engine_get_unique_query_count(ptr: *const SieveEngine) -> usize {
+    match unsafe { ptr.as_ref() } {
+        Some(e) => e.unique_query_count(),
+        None => 0,
+    }
+}
+
+#[no_mangle]
+#[wasm_bindgen]
 pub extern "C" fn engine_detect_auction_collisions(
     ptr: *mut SieveEngine,
     out_ptr: *mut u8,
@@ -304,6 +351,25 @@ pub extern "C" fn engine_aggregate_fragmented_long_tail(
 
 #[no_mangle]
 #[wasm_bindgen]
+pub extern "C" fn engine_aggregate_fragmented_long_tail_micros(
+    ptr: *mut SieveEngine,
+    target_cpa_micros: i64,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    let engine = match unsafe { ptr.as_mut() } {
+        Some(e) => e,
+        None => return 0,
+    };
+    if out_ptr.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_cap) };
+    engine.aggregate_fragmented_long_tail_micros(target_cpa_micros, out)
+}
+
+#[no_mangle]
+#[wasm_bindgen]
 pub extern "C" fn engine_detect_match_type_dilution(
     ptr: *mut SieveEngine,
     out_ptr: *mut u8,
@@ -337,6 +403,26 @@ pub extern "C" fn engine_add_exact_benchmark(
     }
     let query = unsafe { core::slice::from_raw_parts(query_ptr, query_len) };
     engine.add_exact_benchmark(query, benchmark_cpc);
+    0
+}
+
+#[no_mangle]
+#[wasm_bindgen]
+pub extern "C" fn engine_add_exact_benchmark_micros(
+    ptr: *mut SieveEngine,
+    query_ptr: *const u8,
+    query_len: usize,
+    benchmark_cpc_micros: i64,
+) -> i32 {
+    let engine = match unsafe { ptr.as_mut() } {
+        Some(e) => e,
+        None => return -1,
+    };
+    if query_ptr.is_null() || query_len == 0 {
+        return -1;
+    }
+    let query = unsafe { core::slice::from_raw_parts(query_ptr, query_len) };
+    engine.add_exact_benchmark_micros(query, benchmark_cpc_micros);
     0
 }
 
@@ -413,6 +499,38 @@ pub extern "C" fn stats_calculate_cpa_drag(
     0
 }
 
+#[no_mangle]
+#[wasm_bindgen]
+pub extern "C" fn stats_calculate_cpa_drag_micros(
+    cost_micros: i64,
+    conversions: f64,
+    target_cpa_micros: i64,
+    out_ptr: *mut i64,
+) -> i32 {
+    if out_ptr.is_null() {
+        return -1;
+    }
+    let (realized_cpa_micros, marginal_drag_micros, waste_ratio) =
+        calculate_cpa_drag_micros(cost_micros, conversions, target_cpa_micros);
+    let waste_ratio_micros = (waste_ratio * MICROS_PER_UNIT as f64).round() as i64;
+    unsafe {
+        *out_ptr = realized_cpa_micros;
+        *out_ptr.add(1) = marginal_drag_micros;
+        *out_ptr.add(2) = waste_ratio_micros;
+    }
+    0
+}
+
+#[no_mangle]
+#[wasm_bindgen]
+pub extern "C" fn stats_calculate_reallocation_yield(
+    waste_micros: i64,
+    marginal_cpa_micros: i64,
+    gamma: f64,
+) -> f64 {
+    calculate_reallocation_yield(waste_micros, marginal_cpa_micros, gamma)
+}
+
 // -----------------------------------------------------------------------------
 // Safe-List Inversion & Collision Guard ABI
 // -----------------------------------------------------------------------------
@@ -455,10 +573,43 @@ pub extern "C" fn guard_add_safe_term(
 
 #[no_mangle]
 #[wasm_bindgen]
+pub extern "C" fn guard_add_safe_term_micros(
+    ptr: *mut CollisionGuard,
+    term_ptr: *const u8,
+    term_len: usize,
+    conversions_micros: i64,
+) -> i32 {
+    let guard = match unsafe { ptr.as_mut() } {
+        Some(g) => g,
+        None => return -1,
+    };
+    if term_ptr.is_null() || term_len == 0 {
+        return -1;
+    }
+    let term = unsafe { core::slice::from_raw_parts(term_ptr, term_len) };
+    guard.add_safe_term_micros(term, conversions_micros);
+    0
+}
+
+#[no_mangle]
+#[wasm_bindgen]
 pub extern "C" fn guard_evaluate_negative(
     ptr: *mut CollisionGuard,
     cand_ptr: *const u8,
     cand_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    guard_evaluate_negative_with_mode(ptr, cand_ptr, cand_len, 0, out_ptr, out_cap)
+}
+
+#[no_mangle]
+#[wasm_bindgen]
+pub extern "C" fn guard_evaluate_negative_with_mode(
+    ptr: *mut CollisionGuard,
+    cand_ptr: *const u8,
+    cand_len: usize,
+    match_mode: u32,
     out_ptr: *mut u8,
     out_cap: usize,
 ) -> usize {
@@ -471,7 +622,7 @@ pub extern "C" fn guard_evaluate_negative(
     }
     let candidate = unsafe { core::slice::from_raw_parts(cand_ptr, cand_len) };
     let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_cap) };
-    guard.evaluate_negative_json(candidate, out)
+    guard.evaluate_negative_with_mode_json(candidate, NegativeMatchMode::from_u32(match_mode), out)
 }
 
 // -----------------------------------------------------------------------------

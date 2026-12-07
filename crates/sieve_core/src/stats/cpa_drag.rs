@@ -5,6 +5,79 @@
 //! - Non-negative drag clamping and bounded waste ratios.
 //! - Strict mathematical invariants: Zero division-by-zero, Zero NaN, Zero Infinity.
 
+/// Calculates CPA efficiency metrics and marginal waste drag in integer micro-units.
+///
+/// Returns `(realized_cpa_micros, marginal_drag_micros, waste_ratio)`.
+#[inline]
+pub fn calculate_cpa_drag_micros(
+    cost_micros: i64,
+    conversions: f64,
+    target_cpa_micros: i64,
+) -> (i64, i64, f64) {
+    let safe_cost = cost_micros.max(0);
+    let safe_convs = if conversions.is_finite() {
+        conversions.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_target = target_cpa_micros.max(0);
+
+    let realized_cpa_micros = if safe_convs > 0.0 {
+        let val = (safe_cost as f64) / safe_convs;
+        if val.is_finite() {
+            val.round() as i64
+        } else {
+            safe_cost
+        }
+    } else {
+        safe_cost
+    };
+
+    let marginal_drag_micros = if safe_convs <= 0.0 {
+        safe_cost
+    } else {
+        let allowable = (safe_convs * (safe_target as f64)).round();
+        let allowable_i64 = if allowable.is_finite() && allowable >= 0.0 {
+            allowable as i64
+        } else {
+            0
+        };
+        (safe_cost - allowable_i64).max(0)
+    };
+
+    let waste_ratio = if safe_cost > 0 {
+        ((marginal_drag_micros as f64) / (safe_cost as f64)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    (realized_cpa_micros, marginal_drag_micros, waste_ratio)
+}
+
+/// Computes Cobb-Douglas reallocation conversion yield:
+/// `delta_conversions = (waste_micros / marginal_cpa_micros).powf(gamma)`.
+/// Guards against `<= 0` denominators, non-positive waste, and non-finite `NaN`/`Inf` inputs.
+#[inline]
+pub fn calculate_reallocation_yield(
+    waste_micros: i64,
+    marginal_cpa_micros: i64,
+    gamma: f64,
+) -> f64 {
+    if waste_micros <= 0 || marginal_cpa_micros <= 0 || !gamma.is_finite() || gamma <= 0.0 {
+        return 0.0;
+    }
+    let ratio = (waste_micros as f64) / (marginal_cpa_micros as f64);
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return 0.0;
+    }
+    let yield_val = ratio.powf(gamma);
+    if yield_val.is_finite() {
+        yield_val
+    } else {
+        0.0
+    }
+}
+
 /// Calculates CPA efficiency metrics and marginal waste drag.
 ///
 /// Strict Marginal Waste Definition:
@@ -100,5 +173,20 @@ mod tests {
         assert_eq!(cpa_div0, 0.0);
         assert_eq!(drag_div0, 0.0);
         assert_eq!(ratio_div0, 0.0);
+    }
+
+    #[test]
+    fn test_defect02_cobb_douglas_reallocation_yield() {
+        // (883905.56 / 50.00) ^ 0.75 ≈ 1533.12
+        let yield_val = calculate_reallocation_yield(883_905_560_000, 50_000_000, 0.75);
+        assert!((yield_val - 1533.12).abs() < 0.01, "expected ~1533.12, got {}", yield_val);
+
+        // Edge cases: zero/negative/NaN/Inf
+        assert_eq!(calculate_reallocation_yield(0, 50_000_000, 0.75), 0.0);
+        assert_eq!(calculate_reallocation_yield(-100, 50_000_000, 0.75), 0.0);
+        assert_eq!(calculate_reallocation_yield(100_000_000, 0, 0.75), 0.0);
+        assert_eq!(calculate_reallocation_yield(100_000_000, -50_000_000, 0.75), 0.0);
+        assert_eq!(calculate_reallocation_yield(100_000_000, 50_000_000, f64::NAN), 0.0);
+        assert_eq!(calculate_reallocation_yield(100_000_000, 50_000_000, f64::INFINITY), 0.0);
     }
 }

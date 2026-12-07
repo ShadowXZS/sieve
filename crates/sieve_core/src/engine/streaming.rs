@@ -12,6 +12,8 @@ pub struct StreamingChunkFeeder {
     remainder: Vec<u8>,
     record_buf: Vec<u8>,
     ends_buf: Vec<usize>,
+    record_out_pos: usize,
+    ends_out_pos: usize,
     total_records: u64,
 }
 
@@ -28,6 +30,8 @@ impl StreamingChunkFeeder {
             remainder: Vec::with_capacity(4096),
             record_buf: vec![0u8; 64 * 1024],
             ends_buf: vec![0usize; 128],
+            record_out_pos: 0,
+            ends_out_pos: 0,
             total_records: 0,
         }
     }
@@ -35,6 +39,8 @@ impl StreamingChunkFeeder {
     pub fn reset(&mut self) {
         self.reader = ReaderBuilder::new().build();
         self.remainder.clear();
+        self.record_out_pos = 0;
+        self.ends_out_pos = 0;
         self.total_records = 0;
     }
 
@@ -53,33 +59,41 @@ impl StreamingChunkFeeder {
         F: FnMut(&[u8], &[usize]),
     {
         if chunk.is_empty() {
-            if is_final && !self.remainder.is_empty() {
-                let remainder_copy = core::mem::take(&mut self.remainder);
-                self.process_slice(&remainder_copy, true, on_record);
+            if is_final {
+                let mut count = 0;
+                if !self.remainder.is_empty() {
+                    let remainder_copy = core::mem::take(&mut self.remainder);
+                    count += self.process_slice(&remainder_copy, true, &mut on_record);
+                } else {
+                    count += self.flush_final(&mut on_record);
+                }
+                return count;
             }
             return 0;
         }
 
-        // If we have unparsed bytes from a previous chunk, glue them with the start of current chunk
+        let mut processed = 0;
         let mut rest_of_chunk = chunk;
+
         if !self.remainder.is_empty() {
             if let Some(pos) = memchr::memchr(b'\n', chunk) {
                 self.remainder.extend_from_slice(&chunk[..=pos]);
                 let complete_line = core::mem::take(&mut self.remainder);
-                self.process_slice(&complete_line, true, &mut on_record);
                 rest_of_chunk = &chunk[pos + 1..];
+                let flush_now = is_final && rest_of_chunk.is_empty();
+                processed += self.process_slice(&complete_line, flush_now, &mut on_record);
             } else {
                 self.remainder.extend_from_slice(chunk);
                 if is_final {
                     let complete_line = core::mem::take(&mut self.remainder);
-                    self.process_slice(&complete_line, true, &mut on_record);
+                    processed += self.process_slice(&complete_line, true, &mut on_record);
                 }
-                return 0;
+                return processed;
             }
         }
 
         if rest_of_chunk.is_empty() {
-            return 0;
+            return processed;
         }
 
         if !is_final {
@@ -87,58 +101,77 @@ impl StreamingChunkFeeder {
                 let complete_part = &rest_of_chunk[..=last_nl];
                 let trailing = &rest_of_chunk[last_nl + 1..];
                 self.remainder.extend_from_slice(trailing);
-                self.process_slice(complete_part, false, on_record)
+                processed += self.process_slice(complete_part, false, &mut on_record);
             } else {
                 self.remainder.extend_from_slice(rest_of_chunk);
-                0
             }
+            processed
         } else {
-            self.process_slice(rest_of_chunk, true, on_record)
+            processed + self.process_slice(rest_of_chunk, true, &mut on_record)
         }
     }
 
-    fn process_slice<F>(&mut self, mut slice: &[u8], is_final_slice: bool, mut on_record: F) -> usize
+    fn process_slice<F>(&mut self, mut slice: &[u8], is_final_slice: bool, on_record: &mut F) -> usize
     where
         F: FnMut(&[u8], &[usize]),
     {
         let mut processed_records = 0;
-        while !slice.is_empty() {
-            let (result, bytes_in, _bytes_out, ends_out) = self.reader.read_record(
+        loop {
+            let (result, bytes_in, bytes_out, ends_out) = self.reader.read_record(
                 slice,
-                &mut self.record_buf,
-                &mut self.ends_buf,
+                &mut self.record_buf[self.record_out_pos..],
+                &mut self.ends_buf[self.ends_out_pos..],
             );
+
+            self.record_out_pos += bytes_out;
+            self.ends_out_pos += ends_out;
+            slice = &slice[bytes_in..];
 
             match result {
                 ReadRecordResult::Record => {
-                    let end_pos = if ends_out > 0 {
-                        self.ends_buf[ends_out - 1]
+                    let end_pos = if self.ends_out_pos > 0 {
+                        self.ends_buf[self.ends_out_pos - 1]
                     } else {
                         0
                     };
-                    let record_slice = &self.record_buf[..end_pos];
-                    let field_ends = &self.ends_buf[..ends_out];
-                    on_record(record_slice, field_ends);
+                    on_record(
+                        &self.record_buf[..end_pos],
+                        &self.ends_buf[..self.ends_out_pos],
+                    );
+                    self.record_out_pos = 0;
+                    self.ends_out_pos = 0;
                     self.total_records += 1;
                     processed_records += 1;
-                    slice = &slice[bytes_in..];
+                    if slice.is_empty() && !is_final_slice {
+                        break;
+                    }
                 }
                 ReadRecordResult::InputEmpty => {
-                    if !is_final_slice && bytes_in < slice.len() {
-                        self.remainder.extend_from_slice(&slice[bytes_in..]);
+                    if !is_final_slice {
+                        break;
                     }
-                    break;
+                    // On final slice with empty input remaining, one more pass with `&[]` flushes
+                    // any trailing record lacking a newline.
                 }
                 ReadRecordResult::OutputFull | ReadRecordResult::OutputEndsFull => {
                     self.record_buf.resize(self.record_buf.len() * 2, 0);
                     self.ends_buf.resize(self.ends_buf.len() * 2, 0);
                 }
                 ReadRecordResult::End => {
+                    self.record_out_pos = 0;
+                    self.ends_out_pos = 0;
                     break;
                 }
             }
         }
         processed_records
+    }
+
+    fn flush_final<F>(&mut self, on_record: &mut F) -> usize
+    where
+        F: FnMut(&[u8], &[usize]),
+    {
+        self.process_slice(&[], true, on_record)
     }
 }
 
@@ -168,6 +201,20 @@ mod tests {
 
         assert_eq!(record_count, 4);
         assert_eq!(feeder.remainder(), b"");
+    }
+
+    #[test]
+    fn test_streaming_no_trailing_newline_final_flush() {
+        let mut feeder = StreamingChunkFeeder::new();
+        let mut records: Vec<String> = Vec::new();
+        feeder.feed_chunk(b"a,b\n1,2\n3,", false, |rec, _ends| {
+            records.push(String::from_utf8_lossy(rec).into_owned());
+        });
+        assert_eq!(records, vec!["ab", "12"]);
+        feeder.feed_chunk(b"4", true, |rec, _ends| {
+            records.push(String::from_utf8_lossy(rec).into_owned());
+        });
+        assert_eq!(records, vec!["ab", "12", "34"]);
     }
 }
 

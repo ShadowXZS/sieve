@@ -7,19 +7,19 @@
 
 use hashbrown::HashMap;
 
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetricAggregate {
     pub clicks: u64,
-    pub cost: f64,
-    pub conversions: f64,
+    pub cost_micros: i64,
+    pub conversions_micros: i64,
 }
 
 impl MetricAggregate {
     #[inline(always)]
-    pub fn accumulate(&mut self, clicks: u64, cost: f64, conversions: f64) {
+    pub fn accumulate(&mut self, clicks: u64, cost_micros: i64, conversions_micros: i64) {
         self.clicks += clicks;
-        self.cost += cost;
-        self.conversions += conversions;
+        self.cost_micros = self.cost_micros.saturating_add(cost_micros);
+        self.conversions_micros = self.conversions_micros.saturating_add(conversions_micros);
     }
 }
 
@@ -56,7 +56,13 @@ impl RadixTrie {
         }
     }
 
-    pub fn insert_or_accumulate(&mut self, key: &[u8], clicks: u64, cost: f64, conversions: f64) {
+    pub fn insert_or_accumulate(
+        &mut self,
+        key: &[u8],
+        clicks: u64,
+        cost_micros: i64,
+        conversions_micros: i64,
+    ) {
         if key.is_empty() {
             return;
         }
@@ -70,8 +76,8 @@ impl RadixTrie {
                 let mut child = RadixTrieNode::new(remaining);
                 child.metrics = Some(MetricAggregate {
                     clicks,
-                    cost,
-                    conversions,
+                    cost_micros,
+                    conversions_micros,
                 });
                 curr.children.insert(first_byte, child);
                 return;
@@ -89,12 +95,12 @@ impl RadixTrie {
                 remaining = &remaining[common_len..];
                 if remaining.is_empty() {
                     if let Some(m) = &mut child.metrics {
-                        m.accumulate(clicks, cost, conversions);
+                        m.accumulate(clicks, cost_micros, conversions_micros);
                     } else {
                         child.metrics = Some(MetricAggregate {
                             clicks,
-                            cost,
-                            conversions,
+                            cost_micros,
+                            conversions_micros,
                         });
                     }
                     return;
@@ -115,15 +121,15 @@ impl RadixTrie {
                 if remaining.is_empty() {
                     child.metrics = Some(MetricAggregate {
                         clicks,
-                        cost,
-                        conversions,
+                        cost_micros,
+                        conversions_micros,
                     });
                 } else {
                     let mut new_child = RadixTrieNode::new(remaining);
                     new_child.metrics = Some(MetricAggregate {
                         clicks,
-                        cost,
-                        conversions,
+                        cost_micros,
+                        conversions_micros,
                     });
                     child.children.insert(remaining[0], new_child);
                 }

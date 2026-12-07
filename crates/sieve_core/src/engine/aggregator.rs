@@ -2,31 +2,49 @@
 //!
 //! Architectural Guarantees:
 //! - hashbrown::HashMap for high-density metric accumulation.
-//! - Direct &[u8] lookup with zero dynamic string allocations.
-//! - Deterministic reporting gap tracking between summary and query rows.
-//! - memchr-accelerated field parsing and pointer-cached consecutive row aggregation.
+//! - Direct &[u8] lookup with zero dynamic string allocations in hot paths.
+//! - Exact integer micro-unit (`1_000_000` per unit) storage and arithmetic for currency/spend/CPC.
+//! - Lossless header/preamble retention and partial-line remainder buffering across chunks.
 
 use core::fmt::Write;
 use hashbrown::HashMap;
 
+use crate::engine::long_tail::FragmentedLongTailAggregator;
 use crate::schema::detector::{
-    contains_ignore_case, detect_platform_schema, parse_localized_number, resolve_schema_mapping,
-    starts_with_ignore_case, PlatformSchema, SchemaMapping,
+    contains_ignore_case, detect_platform_schema, parse_clicks_u64, parse_localized_micros,
+    resolve_schema_mapping, starts_with_ignore_case, PlatformSchema, SchemaMapping,
+    MICROS_PER_UNIT,
 };
 use crate::tokenizer::ngram::tokenize_ngrams;
 
 pub use crate::engine::radix_trie::MetricAggregate;
 
+struct BufCursor<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> Write for BufCursor<'a> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let remaining = self.buf.len().saturating_sub(self.pos);
+        let to_copy = bytes.len().min(remaining);
+        self.buf[self.pos..self.pos + to_copy].copy_from_slice(&bytes[..to_copy]);
+        self.pos += to_copy;
+        Ok(())
+    }
+}
+
 pub struct NGramAggregator {
     pub unigrams: HashMap<Box<[u8]>, MetricAggregate>,
     pub bigrams: HashMap<Box<[u8]>, MetricAggregate>,
     pub trigrams: HashMap<Box<[u8]>, MetricAggregate>,
-    pub summary_clicks: f64,
-    pub summary_cost: f64,
-    pub summary_conversions: f64,
-    pub aggregated_clicks: f64,
-    pub aggregated_cost: f64,
-    pub aggregated_conversions: f64,
+    pub summary_clicks: u64,
+    pub summary_cost_micros: i64,
+    pub summary_conversions_micros: i64,
+    pub aggregated_clicks: u64,
+    pub aggregated_cost_micros: i64,
+    pub aggregated_conversions_micros: i64,
 }
 
 impl Default for NGramAggregator {
@@ -41,12 +59,12 @@ impl NGramAggregator {
             unigrams: HashMap::with_capacity(4096),
             bigrams: HashMap::with_capacity(4096),
             trigrams: HashMap::with_capacity(4096),
-            summary_clicks: 0.0,
-            summary_cost: 0.0,
-            summary_conversions: 0.0,
-            aggregated_clicks: 0.0,
-            aggregated_cost: 0.0,
-            aggregated_conversions: 0.0,
+            summary_clicks: 0,
+            summary_cost_micros: 0,
+            summary_conversions_micros: 0,
+            aggregated_clicks: 0,
+            aggregated_cost_micros: 0,
+            aggregated_conversions_micros: 0,
         }
     }
 
@@ -54,12 +72,12 @@ impl NGramAggregator {
         self.unigrams.clear();
         self.bigrams.clear();
         self.trigrams.clear();
-        self.summary_clicks = 0.0;
-        self.summary_cost = 0.0;
-        self.summary_conversions = 0.0;
-        self.aggregated_clicks = 0.0;
-        self.aggregated_cost = 0.0;
-        self.aggregated_conversions = 0.0;
+        self.summary_clicks = 0;
+        self.summary_cost_micros = 0;
+        self.summary_conversions_micros = 0;
+        self.aggregated_clicks = 0;
+        self.aggregated_cost_micros = 0;
+        self.aggregated_conversions_micros = 0;
     }
 
     #[inline(always)]
@@ -68,8 +86,8 @@ impl NGramAggregator {
         n: usize,
         token: &[u8],
         clicks: u64,
-        cost: f64,
-        conversions: f64,
+        cost_micros: i64,
+        conversions_micros: i64,
     ) -> *mut MetricAggregate {
         let map = match n {
             1 => &mut self.unigrams,
@@ -79,30 +97,34 @@ impl NGramAggregator {
         };
 
         if let Some(agg) = map.get_mut(token) {
-            agg.accumulate(clicks, cost, conversions);
+            agg.accumulate(clicks, cost_micros, conversions_micros);
             agg as *mut MetricAggregate
         } else {
             let entry = map.entry(Box::from(token)).or_insert(MetricAggregate {
                 clicks,
-                cost,
-                conversions,
+                cost_micros,
+                conversions_micros,
             });
             entry as *mut MetricAggregate
         }
     }
 
     #[inline(always)]
-    pub fn record_summary(&mut self, clicks: f64, cost: f64, conversions: f64) {
-        self.summary_clicks += clicks;
-        self.summary_cost += cost;
-        self.summary_conversions += conversions;
+    pub fn record_summary(&mut self, clicks: u64, cost_micros: i64, conversions_micros: i64) {
+        self.summary_clicks = self.summary_clicks.saturating_add(clicks);
+        self.summary_cost_micros = self.summary_cost_micros.saturating_add(cost_micros);
+        self.summary_conversions_micros = self
+            .summary_conversions_micros
+            .saturating_add(conversions_micros);
     }
 
     #[inline(always)]
-    pub fn record_query_row(&mut self, clicks: f64, cost: f64, conversions: f64) {
-        self.aggregated_clicks += clicks;
-        self.aggregated_cost += cost;
-        self.aggregated_conversions += conversions;
+    pub fn record_query_row(&mut self, clicks: u64, cost_micros: i64, conversions_micros: i64) {
+        self.aggregated_clicks = self.aggregated_clicks.saturating_add(clicks);
+        self.aggregated_cost_micros = self.aggregated_cost_micros.saturating_add(cost_micros);
+        self.aggregated_conversions_micros = self
+            .aggregated_conversions_micros
+            .saturating_add(conversions_micros);
     }
 }
 
@@ -118,17 +140,19 @@ pub enum QueryMatchType {
 pub struct ExactBenchmark {
     pub query: Box<[u8]>,
     pub clicks: u64,
-    pub cost: f64,
-    pub conversions: f64,
+    pub cost_micros: i64,
+    pub conversions_micros: i64,
 }
 
 #[derive(Clone, Debug)]
 pub struct QueryAuctionRecord {
     pub campaign: Box<[u8]>,
     pub adgroup: Box<[u8]>,
+    pub row_count: u64,
     pub clicks: u64,
-    pub cost: f64,
-    pub conversions: f64,
+    pub cost_micros: i64,
+    pub conversions_micros: i64,
+    pub revenue_micros: i64,
     pub is_pmax: bool,
     pub match_type: QueryMatchType,
 }
@@ -137,11 +161,16 @@ pub struct SieveEngine {
     pub schema_mapping: SchemaMapping,
     pub delimiter: u8,
     pub aggregator: NGramAggregator,
+    pub long_tail: FragmentedLongTailAggregator,
     pub header_parsed: bool,
+    pub raw_rows_evaluated: u64,
     pub query_auction_map: HashMap<Box<[u8]>, Vec<QueryAuctionRecord>>,
     pub exact_benchmarks: HashMap<u64, ExactBenchmark>,
     pub remainder_buf: Vec<u8>,
-    // Consecutive repeated query acceleration cache
+    preamble_buf: Vec<u8>,
+    bom_resolved: bool,
+    is_utf16le: bool,
+    utf16_pending: Option<u8>,
     last_query_buf: [u8; 128],
     last_query_len: usize,
     cached_entry_ptrs: [*mut MetricAggregate; 32],
@@ -160,10 +189,16 @@ impl SieveEngine {
             schema_mapping: SchemaMapping::default(),
             delimiter: b',',
             aggregator: NGramAggregator::new(),
+            long_tail: FragmentedLongTailAggregator::default(),
             header_parsed: false,
+            raw_rows_evaluated: 0,
             query_auction_map: HashMap::new(),
             exact_benchmarks: HashMap::new(),
             remainder_buf: Vec::with_capacity(1024),
+            preamble_buf: Vec::with_capacity(512),
+            bom_resolved: false,
+            is_utf16le: false,
+            utf16_pending: None,
             last_query_buf: [0u8; 128],
             last_query_len: 0,
             cached_entry_ptrs: [core::ptr::null_mut(); 32],
@@ -175,110 +210,172 @@ impl SieveEngine {
         self.schema_mapping = SchemaMapping::default();
         self.delimiter = b',';
         self.aggregator.reset();
+        self.long_tail.reset();
         self.header_parsed = false;
+        self.raw_rows_evaluated = 0;
         self.query_auction_map.clear();
         self.exact_benchmarks.clear();
         self.remainder_buf.clear();
+        self.preamble_buf.clear();
+        self.bom_resolved = false;
+        self.is_utf16le = false;
+        self.utf16_pending = None;
         self.last_query_len = 0;
         self.cached_entries_count = 0;
     }
 
-    /// Fast streaming chunk ingestion with chunk boundary line reconstruction.
+    pub fn raw_rows_evaluated(&self) -> u64 {
+        self.raw_rows_evaluated
+    }
+
+    pub fn unique_query_count(&self) -> usize {
+        self.query_auction_map.len()
+    }
+
+    /// Fast streaming chunk ingestion with BOM detection, header retention, and line reconstruction.
     pub fn ingest_chunk(&mut self, chunk: &[u8], is_final: bool) -> i32 {
+        if !self.bom_resolved {
+            if chunk.is_empty() {
+                if is_final && !self.remainder_buf.is_empty() {
+                    let rem = core::mem::take(&mut self.remainder_buf);
+                    return self.ingest_chunk(&rem, true);
+                }
+                return 0;
+            }
+
+            if !self.remainder_buf.is_empty() || (chunk.len() < 3 && !is_final) {
+                self.remainder_buf.extend_from_slice(chunk);
+                if self.remainder_buf.len() < 3 && !is_final {
+                    return 0;
+                }
+                let buffered = core::mem::take(&mut self.remainder_buf);
+                return self.resolve_bom_and_process(&buffered, is_final);
+            }
+
+            return self.resolve_bom_and_process(chunk, is_final);
+        }
+
+        if self.is_utf16le {
+            let decoded = self.decode_utf16le_chunk(chunk);
+            return self.process_streaming_bytes(&decoded, is_final);
+        }
+
         if chunk.is_empty() {
             if is_final && !self.remainder_buf.is_empty() {
                 let remainder = core::mem::take(&mut self.remainder_buf);
-                return self.ingest_slice(&remainder);
+                return self.ingest_slice(&remainder, true);
+            }
+            if is_final && !self.header_parsed && !self.preamble_buf.is_empty() {
+                let pre = core::mem::take(&mut self.preamble_buf);
+                return self.ingest_slice(&pre, true);
             }
             return 0;
-        }
-
-        // Check for UTF-16LE BOM: [0xFF, 0xFE] on initial chunk
-        if !self.header_parsed && chunk.len() >= 2 && chunk[0] == 0xFF && chunk[1] == 0xFE {
-            let utf16_slice = &chunk[2..];
-            let mut decoded_ascii = Vec::with_capacity(utf16_slice.len() / 2);
-            let mut i = 0;
-            while i + 1 < utf16_slice.len() {
-                let low = utf16_slice[i];
-                let high = utf16_slice[i + 1];
-                if high == 0 {
-                    decoded_ascii.push(low);
-                } else {
-                    decoded_ascii.push(b'?');
-                }
-                i += 2;
-            }
-            return self.process_streaming_bytes(&decoded_ascii, is_final);
         }
 
         self.process_streaming_bytes(chunk, is_final)
     }
 
-    fn process_streaming_bytes(&mut self, mut chunk: &[u8], is_final: bool) -> i32 {
-        // Strip UTF-8 BOM if this is the start of the stream
-        if !self.header_parsed
-            && self.remainder_buf.is_empty()
-            && chunk.len() >= 3
-            && chunk[0] == 0xEF
-            && chunk[1] == 0xBB
-            && chunk[2] == 0xBF
-        {
-            chunk = &chunk[3..];
+    fn resolve_bom_and_process(&mut self, bytes: &[u8], is_final: bool) -> i32 {
+        self.bom_resolved = true;
+        if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+            self.is_utf16le = true;
+            let decoded = self.decode_utf16le_chunk(&bytes[2..]);
+            return self.process_streaming_bytes(&decoded, is_final);
+        }
+        let slice = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            &bytes[3..]
+        } else {
+            bytes
+        };
+        self.process_streaming_bytes(slice, is_final)
+    }
+
+    fn decode_utf16le_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(chunk.len() / 2 + 1);
+        let mut idx = 0;
+        if let Some(low) = self.utf16_pending.take() {
+            if let Some(&high) = chunk.first() {
+                out.push(if high == 0 { low } else { b'?' });
+                idx = 1;
+            } else {
+                self.utf16_pending = Some(low);
+                return out;
+            }
+        }
+        while idx + 1 < chunk.len() {
+            let low = chunk[idx];
+            let high = chunk[idx + 1];
+            out.push(if high == 0 { low } else { b'?' });
+            idx += 2;
+        }
+        if idx < chunk.len() {
+            self.utf16_pending = Some(chunk[idx]);
+        }
+        out
+    }
+
+    fn process_streaming_bytes(&mut self, chunk: &[u8], is_final: bool) -> i32 {
+        if chunk.is_empty() {
+            if is_final {
+                if !self.remainder_buf.is_empty() {
+                    let rem = core::mem::take(&mut self.remainder_buf);
+                    return self.ingest_slice(&rem, true);
+                }
+                if !self.header_parsed && !self.preamble_buf.is_empty() {
+                    let pre = core::mem::take(&mut self.preamble_buf);
+                    return self.ingest_slice(&pre, true);
+                }
+            }
+            return 0;
         }
 
-        // If we have remainder bytes from the previous chunk, glue them with the first line of current chunk
         let mut rest_of_chunk = chunk;
         if !self.remainder_buf.is_empty() {
             if let Some(pos) = memchr::memchr(b'\n', chunk) {
-                // Complete line formed!
                 self.remainder_buf.extend_from_slice(&chunk[..=pos]);
                 let complete_line = core::mem::take(&mut self.remainder_buf);
-                self.ingest_slice(&complete_line);
                 rest_of_chunk = &chunk[pos + 1..];
+                self.ingest_slice(&complete_line, is_final && rest_of_chunk.is_empty());
             } else {
-                // Whole chunk is still part of the incomplete line!
                 self.remainder_buf.extend_from_slice(chunk);
                 if is_final {
                     let complete_line = core::mem::take(&mut self.remainder_buf);
-                    self.ingest_slice(&complete_line);
+                    return self.ingest_slice(&complete_line, true);
                 }
                 return 0;
             }
         }
 
         if rest_of_chunk.is_empty() {
+            if is_final && !self.header_parsed && !self.preamble_buf.is_empty() {
+                let pre = core::mem::take(&mut self.preamble_buf);
+                return self.ingest_slice(&pre, true);
+            }
             return 0;
         }
 
         if !is_final {
-            // Find the last newline in rest_of_chunk
             if let Some(last_nl) = memchr::memrchr(b'\n', rest_of_chunk) {
                 let complete_part = &rest_of_chunk[..=last_nl];
                 let trailing_incomplete = &rest_of_chunk[last_nl + 1..];
                 self.remainder_buf.extend_from_slice(trailing_incomplete);
-                self.ingest_slice(complete_part)
+                self.ingest_slice(complete_part, false)
             } else {
-                // No newline in rest_of_chunk, buffer all of it
                 self.remainder_buf.extend_from_slice(rest_of_chunk);
                 0
             }
         } else {
-            // is_final: ingest all remaining bytes
-            self.ingest_slice(rest_of_chunk)
+            self.ingest_slice(rest_of_chunk, true)
         }
     }
 
-    fn ingest_slice(&mut self, mut chunk: &[u8]) -> i32 {
-        // Strip UTF-8 BOM if present
+    fn ingest_slice(&mut self, mut chunk: &[u8], is_final: bool) -> i32 {
         if chunk.len() >= 3 && chunk[0] == 0xEF && chunk[1] == 0xBB && chunk[2] == 0xBF {
             chunk = &chunk[3..];
         }
 
-        // Parse header on initial chunk, scanning past multi-line report headers
+        // Wait for explicit column header across preamble lines/chunks before parsing data rows.
         if !self.header_parsed {
-            let schema = detect_platform_schema(chunk);
-            self.schema_mapping.schema = schema;
-
             let mut remaining = chunk;
             while !self.header_parsed && !remaining.is_empty() {
                 let line_end = memchr::memchr(b'\n', remaining).unwrap_or(remaining.len());
@@ -286,17 +383,24 @@ impl SieveEngine {
                 if line.ends_with(b"\r") {
                     line = &line[..line.len() - 1];
                 }
-
                 let next_chunk = if line_end < remaining.len() {
                     &remaining[line_end + 1..]
                 } else {
                     &[]
                 };
 
-                // Check for delimiter preference (tab or comma)
                 let delim = if line.contains(&b'\t') { b'\t' } else { b',' };
-
                 if is_column_header_line(line, delim) {
+                    let schema = if !self.preamble_buf.is_empty() {
+                        let s = detect_platform_schema(&self.preamble_buf);
+                        if s != PlatformSchema::Unknown {
+                            s
+                        } else {
+                            detect_platform_schema(line)
+                        }
+                    } else {
+                        detect_platform_schema(remaining)
+                    };
                     self.delimiter = delim;
                     let mut header_fields: [&[u8]; 32] = [&[]; 32];
                     let field_count = split_fields(line, delim, &mut header_fields);
@@ -307,17 +411,35 @@ impl SieveEngine {
                         PlatformSchema::GoogleAds
                     };
                     self.header_parsed = true;
+                    self.preamble_buf.clear();
                     chunk = next_chunk;
                     break;
                 }
 
+                if self.preamble_buf.len() + line.len() < 65_536 {
+                    self.preamble_buf.extend_from_slice(line);
+                    self.preamble_buf.push(b'\n');
+                }
                 remaining = next_chunk;
             }
 
-            // Fallback if no explicit column header matched but chunk is present
             if !self.header_parsed {
-                let line_end = memchr::memchr(b'\n', chunk).unwrap_or(chunk.len());
-                let header_line = &chunk[..line_end];
+                if !is_final {
+                    return 0;
+                }
+                // Final fallback when no recognized header matched
+                let buffered = core::mem::take(&mut self.preamble_buf);
+                let src = if !buffered.is_empty() {
+                    buffered.as_slice()
+                } else {
+                    chunk
+                };
+                if src.is_empty() {
+                    return 0;
+                }
+                let line_end = memchr::memchr(b'\n', src).unwrap_or(src.len());
+                let header_line = &src[..line_end];
+                let schema = detect_platform_schema(src);
                 self.delimiter = if header_line.contains(&b'\t') { b'\t' } else { b',' };
                 let mut header_fields: [&[u8]; 32] = [&[]; 32];
                 let field_count = split_fields(header_line, self.delimiter, &mut header_fields);
@@ -328,25 +450,25 @@ impl SieveEngine {
                     PlatformSchema::GoogleAds
                 };
                 self.header_parsed = true;
-                chunk = if line_end < chunk.len() {
-                    &chunk[line_end + 1..]
-                } else {
-                    &[]
-                };
+                let rest = if line_end < src.len() { &src[line_end + 1..] } else { &[] };
+                if !rest.is_empty() {
+                    return self.ingest_data_lines(rest);
+                }
+                return 0;
             }
         }
 
+        self.ingest_data_lines(chunk)
+    }
+
+    fn ingest_data_lines(&mut self, mut chunk: &[u8]) -> i32 {
         let mapping = self.schema_mapping;
         let delim = self.delimiter;
         let mut fields: [&[u8]; 32] = [&[]; 32];
+        let mut norm_buf = [0u8; 512];
 
-        // High-throughput record scanning loop
         while !chunk.is_empty() {
-            let line_end = match memchr::memchr(b'\n', chunk) {
-                Some(pos) => pos,
-                None => chunk.len(),
-            };
-
+            let line_end = memchr::memchr(b'\n', chunk).unwrap_or(chunk.len());
             let mut line = &chunk[..line_end];
             if line.ends_with(b"\r") {
                 line = &line[..line.len() - 1];
@@ -361,148 +483,153 @@ impl SieveEngine {
                         &[]
                     };
 
-                    if query_field.is_empty() {
-                        chunk = if line_end < chunk.len() {
-                            &chunk[line_end + 1..]
+                    if !query_field.is_empty() {
+                        let clicks = if mapping.clicks_col < count {
+                            parse_clicks_u64(fields[mapping.clicks_col])
                         } else {
-                            &[]
+                            0
                         };
-                        continue;
-                    }
 
-                    let clicks = if mapping.clicks_col < count {
-                        parse_localized_number(fields[mapping.clicks_col])
-                    } else {
-                        0.0
-                    };
+                        let cost_micros = if mapping.cost_col < count {
+                            parse_localized_micros(fields[mapping.cost_col])
+                        } else {
+                            0
+                        };
 
-                    let cost = if mapping.cost_col < count {
-                        parse_localized_number(fields[mapping.cost_col])
-                    } else {
-                        0.0
-                    };
+                        let conversions_micros = if mapping.conversions_col < count {
+                            parse_localized_micros(fields[mapping.conversions_col])
+                        } else {
+                            0
+                        };
 
-                    let conversions = if mapping.conversions_col < count {
-                        parse_localized_number(fields[mapping.conversions_col])
-                    } else {
-                        0.0
-                    };
+                        let revenue_micros = if mapping.has_revenue && mapping.revenue_col < count {
+                            parse_localized_micros(fields[mapping.revenue_col])
+                        } else {
+                            0
+                        };
 
-                    let is_summary = starts_with_ignore_case(query_field, b"total")
-                        || starts_with_ignore_case(query_field, b"summary");
+                        let is_summary = starts_with_ignore_case(query_field, b"total")
+                            || starts_with_ignore_case(query_field, b"summary");
 
-                    if is_summary {
-                        self.aggregator.record_summary(clicks, cost, conversions);
-                    } else {
-                        self.aggregator.record_query_row(clicks, cost, conversions);
-                        let clicks_u64 = clicks as u64;
+                        if is_summary {
+                            self.aggregator.record_summary(clicks, cost_micros, conversions_micros);
+                        } else {
+                            self.raw_rows_evaluated += 1;
+                            self.aggregator.record_query_row(clicks, cost_micros, conversions_micros);
 
-                        let match_type = if mapping.has_match_type && mapping.match_type_col < count {
-                            let m = trim_quotes(fields[mapping.match_type_col]);
-                            if contains_ignore_case(m, b"exact") {
-                                QueryMatchType::Exact
-                            } else if contains_ignore_case(m, b"phrase") {
-                                QueryMatchType::Phrase
-                            } else if contains_ignore_case(m, b"broad") {
-                                QueryMatchType::Broad
-                            } else if query_field.starts_with(b"[") && query_field.ends_with(b"]") {
-                                QueryMatchType::Exact
-                            } else if query_field.starts_with(b"\"") && query_field.ends_with(b"\"") {
-                                QueryMatchType::Phrase
+                            let match_type = resolve_match_type(query_field, &fields[..count], &mapping);
+                            let clean_raw = strip_match_syntax(query_field);
+                            let norm_len = normalize_query_bytes(clean_raw, &mut norm_buf);
+                            let norm_query = if norm_len > 0 {
+                                &norm_buf[..norm_len]
                             } else {
-                                QueryMatchType::Broad
+                                clean_raw
+                            };
+
+                            self.long_tail.ingest_query_exact(
+                                norm_query,
+                                clicks,
+                                cost_micros,
+                                conversions_micros,
+                            );
+
+                            if match_type == QueryMatchType::Exact {
+                                let hash = compute_normalized_token_hash(norm_query);
+                                let benchmark = self.exact_benchmarks.entry(hash).or_insert_with(|| {
+                                    ExactBenchmark {
+                                        query: Box::from(norm_query),
+                                        clicks: 0,
+                                        cost_micros: 0,
+                                        conversions_micros: 0,
+                                    }
+                                });
+                                benchmark.clicks = benchmark.clicks.saturating_add(clicks);
+                                benchmark.cost_micros = benchmark.cost_micros.saturating_add(cost_micros);
+                                benchmark.conversions_micros =
+                                    benchmark.conversions_micros.saturating_add(conversions_micros);
                             }
-                        } else if query_field.starts_with(b"[") && query_field.ends_with(b"]") {
-                            QueryMatchType::Exact
-                        } else if query_field.starts_with(b"\"") && query_field.ends_with(b"\"") {
-                            QueryMatchType::Phrase
-                        } else {
-                            QueryMatchType::Broad
-                        };
 
-                        let clean_query = strip_match_syntax(query_field);
+                            let campaign_field = if mapping.has_campaign && mapping.campaign_col < count {
+                                trim_quotes(fields[mapping.campaign_col])
+                            } else {
+                                &[]
+                            };
 
-                        if match_type == QueryMatchType::Exact {
-                            let hash = compute_normalized_token_hash(clean_query);
-                            let benchmark = self.exact_benchmarks.entry(hash).or_insert_with(|| ExactBenchmark {
-                                query: Box::from(clean_query),
-                                clicks: 0,
-                                cost: 0.0,
-                                conversions: 0.0,
-                            });
-                            benchmark.clicks += clicks_u64;
-                            benchmark.cost += cost;
-                            benchmark.conversions += conversions;
-                        }
+                            let adgroup_field = if mapping.has_adgroup && mapping.adgroup_col < count {
+                                trim_quotes(fields[mapping.adgroup_col])
+                            } else {
+                                &[]
+                            };
 
-                        let campaign_field = if mapping.has_campaign && mapping.campaign_col < count {
-                            trim_quotes(fields[mapping.campaign_col])
-                        } else {
-                            &[]
-                        };
+                            let is_pmax = contains_ignore_case(campaign_field, b"pmax")
+                                || contains_ignore_case(campaign_field, b"performance max");
 
-                        let adgroup_field = if mapping.has_adgroup && mapping.adgroup_col < count {
-                            trim_quotes(fields[mapping.adgroup_col])
-                        } else {
-                            &[]
-                        };
+                            let records = self
+                                .query_auction_map
+                                .entry(Box::from(norm_query))
+                                .or_default();
 
-                        let is_pmax = contains_ignore_case(campaign_field, b"pmax")
-                            || contains_ignore_case(campaign_field, b"performance max");
-
-                        let records = self.query_auction_map
-                            .entry(Box::from(clean_query))
-                            .or_default();
-
-                        if let Some(existing) = records.iter_mut().find(|r| {
-                            r.campaign.as_ref() == campaign_field && r.adgroup.as_ref() == adgroup_field && r.match_type == match_type
-                        }) {
-                            existing.clicks += clicks_u64;
-                            existing.cost += cost;
-                            existing.conversions += conversions;
-                        } else {
-                            records.push(QueryAuctionRecord {
-                                campaign: Box::from(campaign_field),
-                                adgroup: Box::from(adgroup_field),
-                                clicks: clicks_u64,
-                                cost,
-                                conversions,
-                                is_pmax,
-                                match_type,
-                            });
-                        }
-
-                        // Check if current query matches the cached consecutive query
-                        let is_same_query = self.last_query_len > 0
-                            && self.last_query_len == clean_query.len()
-                            && &self.last_query_buf[..self.last_query_len] == clean_query
-                            && self.cached_entries_count > 0;
-
-                        if is_same_query {
-                            // Direct metric accumulation via cached pointers (O(1) zero hash overhead)
-                            for &ptr in &self.cached_entry_ptrs[..self.cached_entries_count] {
-                                unsafe {
-                                    (*ptr).accumulate(clicks_u64, cost, conversions);
-                                }
+                            if let Some(existing) = records.iter_mut().find(|r| {
+                                r.campaign.as_ref() == campaign_field
+                                    && r.adgroup.as_ref() == adgroup_field
+                                    && r.match_type == match_type
+                            }) {
+                                existing.row_count += 1;
+                                existing.clicks = existing.clicks.saturating_add(clicks);
+                                existing.cost_micros = existing.cost_micros.saturating_add(cost_micros);
+                                existing.conversions_micros =
+                                    existing.conversions_micros.saturating_add(conversions_micros);
+                                existing.revenue_micros =
+                                    existing.revenue_micros.saturating_add(revenue_micros);
+                            } else {
+                                records.push(QueryAuctionRecord {
+                                    campaign: Box::from(campaign_field),
+                                    adgroup: Box::from(adgroup_field),
+                                    row_count: 1,
+                                    clicks,
+                                    cost_micros,
+                                    conversions_micros,
+                                    revenue_micros,
+                                    is_pmax,
+                                    match_type,
+                                });
                             }
-                        } else {
-                            // Cache miss: update query buffer and re-resolve entries
-                            let copy_len = clean_query.len().min(self.last_query_buf.len());
-                            self.last_query_buf[..copy_len].copy_from_slice(&clean_query[..copy_len]);
-                            self.last_query_len = copy_len;
-                            self.cached_entries_count = 0;
 
-                            let agg = &mut self.aggregator;
-                            let entry_ptrs = &mut self.cached_entry_ptrs;
-                            let count_ref = &mut self.cached_entries_count;
+                            let is_same_query = self.last_query_len > 0
+                                && self.last_query_len == norm_query.len()
+                                && &self.last_query_buf[..self.last_query_len] == norm_query
+                                && self.cached_entries_count > 0;
 
-                            tokenize_ngrams(clean_query, |n, token| {
-                                let ptr = agg.accumulate_ngram(n, token, clicks_u64, cost, conversions);
-                                if !ptr.is_null() && *count_ref < entry_ptrs.len() {
-                                    entry_ptrs[*count_ref] = ptr;
-                                    *count_ref += 1;
+                            if is_same_query {
+                                for &ptr in &self.cached_entry_ptrs[..self.cached_entries_count] {
+                                    unsafe {
+                                        (*ptr).accumulate(clicks, cost_micros, conversions_micros);
+                                    }
                                 }
-                            });
+                            } else {
+                                let copy_len = norm_query.len().min(self.last_query_buf.len());
+                                self.last_query_buf[..copy_len].copy_from_slice(&norm_query[..copy_len]);
+                                self.last_query_len = copy_len;
+                                self.cached_entries_count = 0;
+
+                                let agg = &mut self.aggregator;
+                                let entry_ptrs = &mut self.cached_entry_ptrs;
+                                let count_ref = &mut self.cached_entries_count;
+
+                                tokenize_ngrams(norm_query, |n, token| {
+                                    let ptr = agg.accumulate_ngram(
+                                        n,
+                                        token,
+                                        clicks,
+                                        cost_micros,
+                                        conversions_micros,
+                                    );
+                                    if !ptr.is_null() && *count_ref < entry_ptrs.len() {
+                                        entry_ptrs[*count_ref] = ptr;
+                                        *count_ref += 1;
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -518,7 +645,7 @@ impl SieveEngine {
         0
     }
 
-    /// Exports n-gram metrics formatted as a JSON array into `output`.
+    /// Exports n-gram metrics formatted as a deterministic JSON array sorted by cost descending.
     pub fn export_ngram_metrics(&self, n: usize, output: &mut [u8]) -> usize {
         let map = match n {
             1 => &self.aggregator.unigrams,
@@ -527,41 +654,26 @@ impl SieveEngine {
             _ => return 0,
         };
 
-        struct Cursor<'a> {
-            buf: &'a mut [u8],
-            pos: usize,
-        }
+        let mut items: Vec<(&[u8], &MetricAggregate)> =
+            map.iter().map(|(k, v)| (k.as_ref(), v)).collect();
+        items.sort_by(|a, b| b.1.cost_micros.cmp(&a.1.cost_micros).then_with(|| a.0.cmp(b.0)));
 
-        impl<'a> Write for Cursor<'a> {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let bytes = s.as_bytes();
-                let remaining = self.buf.len().saturating_sub(self.pos);
-                let to_copy = bytes.len().min(remaining);
-                self.buf[self.pos..self.pos + to_copy].copy_from_slice(&bytes[..to_copy]);
-                self.pos += to_copy;
-                Ok(())
-            }
-        }
-
-        let mut cursor = Cursor {
-            buf: output,
-            pos: 0,
-        };
-
+        let mut cursor = BufCursor { buf: output, pos: 0 };
         let _ = cursor.write_str("[");
-        let mut first = true;
 
-        for (token, metrics) in map.iter() {
-            if !first {
+        for (i, (token, metrics)) in items.iter().enumerate() {
+            if i > 0 {
                 let _ = cursor.write_str(",");
             }
-            first = false;
-
             let token_str = core::str::from_utf8(token).unwrap_or("");
             let _ = write!(
                 cursor,
-                r#"{{"token":"{}","clicks":{},"cost":{:.2},"conversions":{:.0}}}"#,
-                token_str, metrics.clicks, metrics.cost, metrics.conversions
+                r#"{{"token":"{}","clicks":{},"cost":{:.2},"cost_micros":{},"conversions":{:.0}}}"#,
+                token_str,
+                metrics.clicks,
+                metrics.cost_micros as f64 / MICROS_PER_UNIT as f64,
+                metrics.cost_micros,
+                metrics.conversions_micros as f64 / MICROS_PER_UNIT as f64
             );
         }
 
@@ -569,90 +681,99 @@ impl SieveEngine {
         cursor.pos
     }
 
-    /// Writes reporting gap metrics into a 6-element f64 buffer.
+    /// Writes reporting gap metrics into a 6-element `f64` buffer.
     pub fn write_reporting_gap(&self, out: &mut [f64; 6]) {
-        let summary_clicks = self.aggregator.summary_clicks;
-        let aggregated_clicks = self.aggregator.aggregated_clicks;
-        let gap_clicks = summary_clicks - aggregated_clicks;
+        let mut micros = [0i64; 6];
+        self.write_reporting_gap_micros(&mut micros);
+        out[0] = micros[0] as f64;
+        out[1] = micros[1] as f64;
+        out[2] = micros[2] as f64;
+        out[3] = micros[3] as f64 / MICROS_PER_UNIT as f64;
+        out[4] = micros[4] as f64 / MICROS_PER_UNIT as f64;
+        out[5] = micros[5] as f64 / MICROS_PER_UNIT as f64;
+    }
 
-        let summary_cost = self.aggregator.summary_cost;
-        let aggregated_cost = self.aggregator.aggregated_cost;
-        let gap_cost = summary_cost - aggregated_cost;
-
+    /// Writes exact integer reporting gap metrics (`clicks` and `cost_micros`).
+    pub fn write_reporting_gap_micros(&self, out: &mut [i64; 6]) {
+        let summary_clicks = self.aggregator.summary_clicks as i64;
+        let aggregated_clicks = self.aggregator.aggregated_clicks as i64;
         out[0] = summary_clicks;
         out[1] = aggregated_clicks;
-        out[2] = gap_clicks;
-        out[3] = summary_cost;
-        out[4] = aggregated_cost;
-        out[5] = gap_cost;
+        out[2] = summary_clicks - aggregated_clicks;
+        out[3] = self.aggregator.summary_cost_micros;
+        out[4] = self.aggregator.aggregated_cost_micros;
+        out[5] = self.aggregator.summary_cost_micros - self.aggregator.aggregated_cost_micros;
     }
 
     /// Isolates identical queries mapped across competing AdGroup and Campaign IDs.
     pub fn detect_auction_collisions(&self, output: &mut [u8]) -> usize {
-        struct Cursor<'a> {
-            buf: &'a mut [u8],
-            pos: usize,
+        struct CollisionEntry<'a> {
+            query: &'a [u8],
+            campaigns: Vec<&'a [u8]>,
+            total_clicks: u64,
+            total_cost_micros: i64,
         }
 
-        impl<'a> Write for Cursor<'a> {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let bytes = s.as_bytes();
-                let remaining = self.buf.len().saturating_sub(self.pos);
-                let to_copy = bytes.len().min(remaining);
-                self.buf[self.pos..self.pos + to_copy].copy_from_slice(&bytes[..to_copy]);
-                self.pos += to_copy;
-                Ok(())
-            }
-        }
-
-        let mut cursor = Cursor {
-            buf: output,
-            pos: 0,
-        };
-        let _ = cursor.write_str("[");
-        let mut first = true;
-
+        let mut entries: Vec<CollisionEntry<'_>> = Vec::new();
         for (query, records) in &self.query_auction_map {
             let mut unique_campaigns: Vec<&[u8]> = Vec::with_capacity(records.len());
             let mut total_clicks = 0u64;
-            let mut total_cost = 0.0f64;
+            let mut total_cost_micros = 0i64;
 
             for r in records {
-                total_clicks += r.clicks;
-                total_cost += r.cost;
+                total_clicks = total_clicks.saturating_add(r.clicks);
+                total_cost_micros = total_cost_micros.saturating_add(r.cost_micros);
                 if !unique_campaigns.contains(&r.campaign.as_ref()) {
                     unique_campaigns.push(&r.campaign);
                 }
             }
 
             if unique_campaigns.len() > 1 {
-                if !first {
+                entries.push(CollisionEntry {
+                    query: query.as_ref(),
+                    campaigns: unique_campaigns,
+                    total_clicks,
+                    total_cost_micros,
+                });
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            b.total_cost_micros
+                .cmp(&a.total_cost_micros)
+                .then_with(|| a.query.cmp(b.query))
+        });
+
+        let mut cursor = BufCursor { buf: output, pos: 0 };
+        let _ = cursor.write_str("[");
+
+        for (i, entry) in entries.iter().enumerate() {
+            if i > 0 {
+                let _ = cursor.write_str(",");
+            }
+            let query_str = core::str::from_utf8(entry.query).unwrap_or("");
+            let _ = write!(
+                cursor,
+                r#"{{"query":"{}","competing_campaigns_count":{},"campaigns":["#,
+                query_str,
+                entry.campaigns.len()
+            );
+
+            for (idx, &c) in entry.campaigns.iter().enumerate() {
+                if idx > 0 {
                     let _ = cursor.write_str(",");
                 }
-                first = false;
-
-                let query_str = core::str::from_utf8(query).unwrap_or("");
-                let _ = write!(
-                    cursor,
-                    r#"{{"query":"{}","competing_campaigns_count":{},"campaigns":["#,
-                    query_str,
-                    unique_campaigns.len()
-                );
-
-                for (idx, &c) in unique_campaigns.iter().enumerate() {
-                    if idx > 0 {
-                        let _ = cursor.write_str(",");
-                    }
-                    let c_str = core::str::from_utf8(c).unwrap_or("");
-                    let _ = write!(cursor, r#""{}""#, c_str);
-                }
-
-                let _ = write!(
-                    cursor,
-                    r#"],"total_clicks":{},"total_cost":{:.2}}}"#,
-                    total_clicks, total_cost
-                );
+                let c_str = core::str::from_utf8(c).unwrap_or("");
+                let _ = write!(cursor, r#""{}""#, c_str);
             }
+
+            let _ = write!(
+                cursor,
+                r#"],"total_clicks":{},"total_cost":{:.2},"total_cost_micros":{}}}"#,
+                entry.total_clicks,
+                entry.total_cost_micros as f64 / MICROS_PER_UNIT as f64,
+                entry.total_cost_micros
+            );
         }
 
         let _ = cursor.write_str("]");
@@ -661,117 +782,110 @@ impl SieveEngine {
 
     /// Isolates queries with higher CPC and lower conversions under PMax compared to Search.
     pub fn detect_pmax_cannibalization(&self, output: &mut [u8]) -> usize {
-        struct Cursor<'a> {
-            buf: &'a mut [u8],
-            pos: usize,
+        struct PmaxEntry<'a> {
+            query: &'a [u8],
+            search_cpc_micros: i64,
+            pmax_cpc_micros: i64,
+            search_conv_micros: i64,
+            pmax_conv_micros: i64,
+            cpc_inflation: f64,
         }
 
-        impl<'a> Write for Cursor<'a> {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let bytes = s.as_bytes();
-                let remaining = self.buf.len().saturating_sub(self.pos);
-                let to_copy = bytes.len().min(remaining);
-                self.buf[self.pos..self.pos + to_copy].copy_from_slice(&bytes[..to_copy]);
-                self.pos += to_copy;
-                Ok(())
-            }
-        }
-
-        let mut cursor = Cursor {
-            buf: output,
-            pos: 0,
-        };
-        let _ = cursor.write_str("[");
-        let mut first = true;
-
+        let mut entries: Vec<PmaxEntry<'_>> = Vec::new();
         for (query, records) in &self.query_auction_map {
             let mut search_clicks = 0u64;
-            let mut search_cost = 0.0f64;
-            let mut search_conv = 0.0f64;
-
+            let mut search_cost_micros = 0i64;
+            let mut search_conv_micros = 0i64;
             let mut pmax_clicks = 0u64;
-            let mut pmax_cost = 0.0f64;
-            let mut pmax_conv = 0.0f64;
+            let mut pmax_cost_micros = 0i64;
+            let mut pmax_conv_micros = 0i64;
 
             for r in records {
                 if r.is_pmax {
                     pmax_clicks += r.clicks;
-                    pmax_cost += r.cost;
-                    pmax_conv += r.conversions;
+                    pmax_cost_micros += r.cost_micros;
+                    pmax_conv_micros += r.conversions_micros;
                 } else {
                     search_clicks += r.clicks;
-                    search_cost += r.cost;
-                    search_conv += r.conversions;
+                    search_cost_micros += r.cost_micros;
+                    search_conv_micros += r.conversions_micros;
                 }
             }
 
             if search_clicks > 0 && pmax_clicks > 0 {
-                let search_cpc = search_cost / search_clicks as f64;
-                let pmax_cpc = pmax_cost / pmax_clicks as f64;
+                let search_cpc_micros = search_cost_micros / search_clicks as i64;
+                let pmax_cpc_micros = pmax_cost_micros / pmax_clicks as i64;
 
-                if pmax_cpc > search_cpc && pmax_conv < search_conv {
-                    if !first {
-                        let _ = cursor.write_str(",");
-                    }
-                    first = false;
-
-                    let query_str = core::str::from_utf8(query).unwrap_or("");
-                    let cpc_inflation = if search_cpc > 0.0 {
-                        pmax_cpc / search_cpc
+                if pmax_cpc_micros > search_cpc_micros && pmax_conv_micros < search_conv_micros {
+                    let cpc_inflation = if search_cpc_micros > 0 {
+                        pmax_cpc_micros as f64 / search_cpc_micros as f64
                     } else {
                         0.0
                     };
-
-                    let _ = write!(
-                        cursor,
-                        r#"{{"query":"{}","search_cpc":{:.2},"pmax_cpc":{:.2},"search_conversions":{:.0},"pmax_conversions":{:.0},"cpc_inflation_ratio":{:.2}}}"#,
-                        query_str, search_cpc, pmax_cpc, search_conv, pmax_conv, cpc_inflation
-                    );
+                    entries.push(PmaxEntry {
+                        query: query.as_ref(),
+                        search_cpc_micros,
+                        pmax_cpc_micros,
+                        search_conv_micros,
+                        pmax_conv_micros,
+                        cpc_inflation,
+                    });
                 }
             }
+        }
+
+        entries.sort_by(|a, b| {
+            b.pmax_cpc_micros
+                .cmp(&a.pmax_cpc_micros)
+                .then_with(|| a.query.cmp(b.query))
+        });
+
+        let mut cursor = BufCursor { buf: output, pos: 0 };
+        let _ = cursor.write_str("[");
+
+        for (i, e) in entries.iter().enumerate() {
+            if i > 0 {
+                let _ = cursor.write_str(",");
+            }
+            let query_str = core::str::from_utf8(e.query).unwrap_or("");
+            let _ = write!(
+                cursor,
+                r#"{{"query":"{}","search_cpc":{:.2},"search_cpc_micros":{},"pmax_cpc":{:.2},"pmax_cpc_micros":{},"search_conversions":{:.0},"pmax_conversions":{:.0},"cpc_inflation_ratio":{:.2}}}"#,
+                query_str,
+                e.search_cpc_micros as f64 / MICROS_PER_UNIT as f64,
+                e.search_cpc_micros,
+                e.pmax_cpc_micros as f64 / MICROS_PER_UNIT as f64,
+                e.pmax_cpc_micros,
+                e.search_conv_micros as f64 / MICROS_PER_UNIT as f64,
+                e.pmax_conv_micros as f64 / MICROS_PER_UNIT as f64,
+                e.cpc_inflation
+            );
         }
 
         let _ = cursor.write_str("]");
         cursor.pos
     }
 
-    /// Exports all unique search queries recorded in query_auction_map as JSON.
-    pub fn export_query_records(&self, output: &mut [u8]) -> usize {
-        struct Cursor<'a> {
-            buf: &'a mut [u8],
-            pos: usize,
-        }
-
-        impl<'a> Write for Cursor<'a> {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let bytes = s.as_bytes();
-                let remaining = self.buf.len().saturating_sub(self.pos);
-                let to_copy = bytes.len().min(remaining);
-                self.buf[self.pos..self.pos + to_copy].copy_from_slice(&bytes[..to_copy]);
-                self.pos += to_copy;
-                Ok(())
-            }
-        }
-
-        let mut cursor = Cursor {
-            buf: output,
-            pos: 0,
-        };
-        let _ = cursor.write_str("[");
-        let mut first = true;
-
+    fn sorted_query_aggregates(&self) -> Vec<AggregatedQueryView<'_>> {
+        let mut out: Vec<AggregatedQueryView<'_>> =
+            Vec::with_capacity(self.query_auction_map.len());
         for (query, records) in &self.query_auction_map {
+            let mut occurrence_count = 0u64;
             let mut total_clicks = 0u64;
-            let mut total_cost = 0.0f64;
-            let mut total_conversions = 0.0f64;
+            let mut total_cost_micros = 0i64;
+            let mut total_conversions_micros = 0i64;
+            let mut total_revenue_micros = 0i64;
             let mut first_campaign: &[u8] = &[];
             let mut first_adgroup: &[u8] = &[];
             let mut unique_campaigns: Vec<&[u8]> = Vec::new();
 
             for r in records {
-                total_clicks += r.clicks;
-                total_cost += r.cost;
-                total_conversions += r.conversions;
+                occurrence_count += r.row_count;
+                total_clicks = total_clicks.saturating_add(r.clicks);
+                total_cost_micros = total_cost_micros.saturating_add(r.cost_micros);
+                total_conversions_micros =
+                    total_conversions_micros.saturating_add(r.conversions_micros);
+                total_revenue_micros = total_revenue_micros.saturating_add(r.revenue_micros);
                 if first_campaign.is_empty() && !r.campaign.is_empty() {
                     first_campaign = &r.campaign;
                 }
@@ -783,23 +897,53 @@ impl SieveEngine {
                 }
             }
 
-            if !first {
+            out.push(AggregatedQueryView {
+                query: query.as_ref(),
+                first_campaign,
+                first_adgroup,
+                occurrence_count,
+                total_clicks,
+                total_cost_micros,
+                total_conversions_micros,
+                total_revenue_micros,
+                has_collision: unique_campaigns.len() > 1,
+            });
+        }
+
+        out.sort_by(|a, b| {
+            b.total_cost_micros
+                .cmp(&a.total_cost_micros)
+                .then_with(|| a.query.cmp(b.query))
+        });
+        out
+    }
+
+    /// Exports all unique normalized queries sorted deterministically by aggregated spend descending.
+    pub fn export_query_records(&self, output: &mut [u8]) -> usize {
+        let sorted = self.sorted_query_aggregates();
+        let mut cursor = BufCursor { buf: output, pos: 0 };
+        let _ = cursor.write_str("[");
+
+        for (i, item) in sorted.iter().enumerate() {
+            if i > 0 {
                 let _ = cursor.write_str(",");
             }
-            first = false;
-
-            let has_collision = unique_campaigns.len() > 1;
-
             let _ = cursor.write_str(r#"{"query":""#);
-            write_escaped_json_str(&mut cursor, query);
+            write_escaped_json_str(&mut cursor, item.query);
             let _ = cursor.write_str(r#"","campaign":""#);
-            write_escaped_json_str(&mut cursor, first_campaign);
+            write_escaped_json_str(&mut cursor, item.first_campaign);
             let _ = cursor.write_str(r#"","adgroup":""#);
-            write_escaped_json_str(&mut cursor, first_adgroup);
+            write_escaped_json_str(&mut cursor, item.first_adgroup);
             let _ = write!(
                 cursor,
-                r#"","clicks":{},"cost":{:.2},"conversions":{:.2},"has_collision":{}}}"#,
-                total_clicks, total_cost, total_conversions, has_collision
+                r#"","occurrence_count":{},"clicks":{},"cost":{:.2},"cost_micros":{},"conversions":{:.2},"revenue_micros":{},"has_collision":{}}}"#,
+                item.occurrence_count,
+                item.total_clicks,
+                item.total_cost_micros as f64 / MICROS_PER_UNIT as f64,
+                item.total_cost_micros,
+                item.total_conversions_micros as f64 / MICROS_PER_UNIT as f64,
+                item.total_revenue_micros,
+                item.has_collision
             );
         }
 
@@ -807,80 +951,58 @@ impl SieveEngine {
         cursor.pos
     }
 
-    /// Exports search term records in high-performance Arrow-compatible columnar layout.
-    /// Returns number of bytes written to `output`.
+    /// Exports search term records in `0x53494556` binary columnar layout with integer `u64` clicks
+    /// and integer `i64` micro-unit `cost_micros` (`$1.00 = 1_000_000`).
     pub fn export_columnar_records(&self, output: &mut [u8]) -> usize {
-        let n = self.query_auction_map.len();
+        let sorted = self.sorted_query_aggregates();
+        let n = sorted.len();
         if n == 0 {
             return 0;
         }
 
-        // Pass 1: compute string sizes
         let mut query_bytes_len = 0usize;
         let mut campaign_bytes_len = 0usize;
         let mut adgroup_bytes_len = 0usize;
-
-        for (query, records) in &self.query_auction_map {
-            query_bytes_len += query.len();
-            let mut first_campaign: &[u8] = &[];
-            let mut first_adgroup: &[u8] = &[];
-            for r in records {
-                if first_campaign.is_empty() && !r.campaign.is_empty() {
-                    first_campaign = &r.campaign;
-                }
-                if first_adgroup.is_empty() && !r.adgroup.is_empty() {
-                    first_adgroup = &r.adgroup;
-                }
-            }
-            campaign_bytes_len += first_campaign.len();
-            adgroup_bytes_len += first_adgroup.len();
+        for item in &sorted {
+            query_bytes_len += item.query.len();
+            campaign_bytes_len += item.first_campaign.len();
+            adgroup_bytes_len += item.first_adgroup.len();
         }
 
+        #[inline(always)]
         fn align8(pos: usize) -> usize {
             (pos + 7) & !7
         }
 
-        let header_len = 80usize; // 20 * 4 bytes
+        let header_len = 80usize;
         let query_offsets_pos = align8(header_len);
         let query_offsets_len = (n + 1) * 4;
-
         let query_data_pos = align8(query_offsets_pos + query_offsets_len);
         let query_data_len = query_bytes_len;
 
         let campaign_offsets_pos = align8(query_data_pos + query_data_len);
         let campaign_offsets_len = (n + 1) * 4;
-
         let campaign_data_pos = align8(campaign_offsets_pos + campaign_offsets_len);
         let campaign_data_len = campaign_bytes_len;
 
         let adgroup_offsets_pos = align8(campaign_data_pos + campaign_data_len);
         let adgroup_offsets_len = (n + 1) * 4;
-
         let adgroup_data_pos = align8(adgroup_offsets_pos + adgroup_offsets_len);
         let adgroup_data_len = adgroup_bytes_len;
 
         let clicks_pos = align8(adgroup_data_pos + adgroup_data_len);
-        let clicks_len = n * 8;
-
-        let cost_pos = align8(clicks_pos + clicks_len);
-        let cost_len = n * 8;
-
-        let conversions_pos = align8(cost_pos + cost_len);
-        let conversions_len = n * 8;
-
-        let has_collision_pos = align8(conversions_pos + conversions_len);
-        let has_collision_len = n;
-
-        let total_size = align8(has_collision_pos + has_collision_len);
+        let cost_pos = align8(clicks_pos + n * 8);
+        let conversions_pos = align8(cost_pos + n * 8);
+        let has_collision_pos = align8(conversions_pos + n * 8);
+        let total_size = align8(has_collision_pos + n);
 
         if output.len() < total_size {
             return 0;
         }
 
-        // Write header
         let header_u32 = [
-            0x53494556u32, // 'SIEV'
-            1u32,          // version
+            0x53494556u32,
+            1u32,
             n as u32,
             query_offsets_pos as u32,
             query_offsets_len as u32,
@@ -905,17 +1027,14 @@ impl SieveEngine {
             output[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
         }
 
-        // Pass 2: populate buffers
         let mut cur_query_offset = 0i32;
         let mut cur_campaign_offset = 0i32;
         let mut cur_adgroup_offset = 0i32;
-
         let mut q_data_cursor = query_data_pos;
         let mut c_data_cursor = campaign_data_pos;
         let mut a_data_cursor = adgroup_data_pos;
 
-        for (row_idx, (query, records)) in self.query_auction_map.iter().enumerate() {
-            // Write offsets
+        for (row_idx, item) in sorted.iter().enumerate() {
             output[query_offsets_pos + row_idx * 4..query_offsets_pos + (row_idx + 1) * 4]
                 .copy_from_slice(&cur_query_offset.to_le_bytes());
             output[campaign_offsets_pos + row_idx * 4..campaign_offsets_pos + (row_idx + 1) * 4]
@@ -923,58 +1042,30 @@ impl SieveEngine {
             output[adgroup_offsets_pos + row_idx * 4..adgroup_offsets_pos + (row_idx + 1) * 4]
                 .copy_from_slice(&cur_adgroup_offset.to_le_bytes());
 
-            // Write query string
-            output[q_data_cursor..q_data_cursor + query.len()].copy_from_slice(query);
-            q_data_cursor += query.len();
-            cur_query_offset += query.len() as i32;
+            output[q_data_cursor..q_data_cursor + item.query.len()].copy_from_slice(item.query);
+            q_data_cursor += item.query.len();
+            cur_query_offset += item.query.len() as i32;
 
-            // Compute aggregates
-            let mut total_clicks = 0u64;
-            let mut total_cost = 0.0f64;
-            let mut total_conversions = 0.0f64;
-            let mut first_campaign: &[u8] = &[];
-            let mut first_adgroup: &[u8] = &[];
-            let mut unique_campaigns: Vec<&[u8]> = Vec::new();
+            output[c_data_cursor..c_data_cursor + item.first_campaign.len()]
+                .copy_from_slice(item.first_campaign);
+            c_data_cursor += item.first_campaign.len();
+            cur_campaign_offset += item.first_campaign.len() as i32;
 
-            for r in records {
-                total_clicks += r.clicks;
-                total_cost += r.cost;
-                total_conversions += r.conversions;
-                if first_campaign.is_empty() && !r.campaign.is_empty() {
-                    first_campaign = &r.campaign;
-                }
-                if first_adgroup.is_empty() && !r.adgroup.is_empty() {
-                    first_adgroup = &r.adgroup;
-                }
-                if !unique_campaigns.contains(&r.campaign.as_ref()) {
-                    unique_campaigns.push(&r.campaign);
-                }
-            }
+            output[a_data_cursor..a_data_cursor + item.first_adgroup.len()]
+                .copy_from_slice(item.first_adgroup);
+            a_data_cursor += item.first_adgroup.len();
+            cur_adgroup_offset += item.first_adgroup.len() as i32;
 
-            // Write campaign string
-            output[c_data_cursor..c_data_cursor + first_campaign.len()].copy_from_slice(first_campaign);
-            c_data_cursor += first_campaign.len();
-            cur_campaign_offset += first_campaign.len() as i32;
-
-            // Write adgroup string
-            output[a_data_cursor..a_data_cursor + first_adgroup.len()].copy_from_slice(first_adgroup);
-            a_data_cursor += first_adgroup.len();
-            cur_adgroup_offset += first_adgroup.len() as i32;
-
-            // Write metrics
-            let clicks_f64 = total_clicks as f64;
             output[clicks_pos + row_idx * 8..clicks_pos + (row_idx + 1) * 8]
-                .copy_from_slice(&clicks_f64.to_le_bytes());
+                .copy_from_slice(&item.total_clicks.to_le_bytes());
             output[cost_pos + row_idx * 8..cost_pos + (row_idx + 1) * 8]
-                .copy_from_slice(&total_cost.to_le_bytes());
+                .copy_from_slice(&item.total_cost_micros.to_le_bytes());
+            let conv_f64 = item.total_conversions_micros as f64 / MICROS_PER_UNIT as f64;
             output[conversions_pos + row_idx * 8..conversions_pos + (row_idx + 1) * 8]
-                .copy_from_slice(&total_conversions.to_le_bytes());
-
-            let has_collision = if unique_campaigns.len() > 1 { 1u8 } else { 0u8 };
-            output[has_collision_pos + row_idx] = has_collision;
+                .copy_from_slice(&conv_f64.to_le_bytes());
+            output[has_collision_pos + row_idx] = if item.has_collision { 1u8 } else { 0u8 };
         }
 
-        // Final offsets
         output[query_offsets_pos + n * 4..query_offsets_pos + (n + 1) * 4]
             .copy_from_slice(&cur_query_offset.to_le_bytes());
         output[campaign_offsets_pos + n * 4..campaign_offsets_pos + (n + 1) * 4]
@@ -985,8 +1076,18 @@ impl SieveEngine {
         total_size
     }
 
-    /// Explicitly registers or overrides an exact match keyword benchmark CPC.
+    /// Explicitly registers or overrides an exact match keyword benchmark CPC in micro-units.
     pub fn add_exact_benchmark(&mut self, query: &[u8], benchmark_cpc: f64) {
+        let micros = if benchmark_cpc.is_finite() {
+            (benchmark_cpc * MICROS_PER_UNIT as f64).round() as i64
+        } else {
+            0
+        };
+        self.add_exact_benchmark_micros(query, micros);
+    }
+
+    /// Explicitly registers or overrides an exact match keyword benchmark CPC in `i64` micro-units.
+    pub fn add_exact_benchmark_micros(&mut self, query: &[u8], benchmark_cpc_micros: i64) {
         let clean = strip_match_syntax(query);
         let hash = compute_normalized_token_hash(clean);
         self.exact_benchmarks.insert(
@@ -994,201 +1095,105 @@ impl SieveEngine {
             ExactBenchmark {
                 query: Box::from(clean),
                 clicks: 1,
-                cost: benchmark_cpc,
-                conversions: 0.0,
+                cost_micros: benchmark_cpc_micros,
+                conversions_micros: 0,
             },
         );
     }
 
-    /// Identifies shared root tokens across long-tail queries (queries with <= 2 clicks)
-    /// that collectively cause significant waste.
-    /// Executes entirely in WASM, streaming JSON directly to the output buffer without creating
-    /// intermediate dynamic string arrays.
+    /// Exports fragmented long-tail root tokens (`<= 2` clicks) via `FragmentedLongTailAggregator`.
     pub fn aggregate_fragmented_long_tail(&self, target_cpa: f64, output: &mut [u8]) -> usize {
-        let safe_target_cpa = if target_cpa > 0.0 { target_cpa } else { 50.0 };
-        let mut root_token_map: HashMap<Box<[u8]>, LongTailRootAggregate> = HashMap::with_capacity(1024);
-
-        let mut total_long_tail_queries: u64 = 0;
-        let mut total_long_tail_clicks: u64 = 0;
-        let mut total_long_tail_cost: f64 = 0.0;
-        let mut total_long_tail_waste: f64 = 0.0;
-
-        for (query, records) in &self.query_auction_map {
-            let mut query_clicks = 0u64;
-            let mut query_cost = 0.0f64;
-            let mut query_conversions = 0.0f64;
-
-            for r in records {
-                query_clicks += r.clicks;
-                query_cost += r.cost;
-                query_conversions += r.conversions;
-            }
-
-            // Long-tail threshold: queries with <= 2 clicks
-            if query_clicks <= 2 {
-                total_long_tail_queries += 1;
-                total_long_tail_clicks += query_clicks;
-                total_long_tail_cost += query_cost;
-
-                let waste = if query_conversions <= 0.0 {
-                    query_cost
-                } else {
-                    (query_cost - query_conversions * safe_target_cpa).max(0.0)
-                };
-                total_long_tail_waste += waste;
-
-                // Extract unique root tokens from this query
-                let mut seen_tokens: Vec<Box<[u8]>> = Vec::with_capacity(8);
-                crate::guard::safe_list::split_words(query, |w| {
-                    if w.len() >= 2 && !seen_tokens.iter().any(|existing| existing.as_ref() == w) {
-                        seen_tokens.push(Box::from(w));
-                    }
-                });
-
-                for token in seen_tokens {
-                    let entry = root_token_map.entry(token).or_default();
-                    entry.query_count += 1;
-                    entry.clicks += query_clicks;
-                    entry.cost += query_cost;
-                    entry.conversions += query_conversions;
-                    entry.waste += waste;
-                }
-            }
-        }
-
-        // Shared root tokens across queries: query_count >= 2 and waste > 0
-        let mut shared_roots: Vec<(&[u8], &LongTailRootAggregate)> = root_token_map
-            .iter()
-            .filter(|(_, agg)| agg.query_count >= 2 && agg.waste > 0.0)
-            .map(|(t, agg)| (t.as_ref(), agg))
-            .collect();
-
-        // Sort by waste descending
-        shared_roots.sort_by(|a, b| {
-            b.1.waste
-                .partial_cmp(&a.1.waste)
-                .unwrap_or(core::cmp::Ordering::Equal)
-        });
-
-        struct Cursor<'a> {
-            buf: &'a mut [u8],
-            pos: usize,
-        }
-
-        impl<'a> Write for Cursor<'a> {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let bytes = s.as_bytes();
-                let remaining = self.buf.len().saturating_sub(self.pos);
-                let to_copy = bytes.len().min(remaining);
-                self.buf[self.pos..self.pos + to_copy].copy_from_slice(&bytes[..to_copy]);
-                self.pos += to_copy;
-                Ok(())
-            }
-        }
-
-        let mut cursor = Cursor {
-            buf: output,
-            pos: 0,
+        let target_micros = if target_cpa.is_finite() && target_cpa > 0.0 {
+            (target_cpa * MICROS_PER_UNIT as f64).round() as i64
+        } else {
+            50_000_000
         };
-        let _ = write!(
-            cursor,
-            r#"{{"total_long_tail_queries":{},"total_long_tail_clicks":{},"total_long_tail_cost":{:.2},"total_long_tail_waste":{:.2},"identified_root_tokens_count":{},"root_tokens":["#,
-            total_long_tail_queries,
-            total_long_tail_clicks,
-            total_long_tail_cost,
-            total_long_tail_waste,
-            shared_roots.len()
-        );
-
-        for (i, (token, agg)) in shared_roots.iter().enumerate() {
-            if i > 0 {
-                let _ = cursor.write_str(",");
-            }
-            let token_str = core::str::from_utf8(token).unwrap_or("");
-            let _ = write!(
-                cursor,
-                r#"{{"token":"{}","query_count":{},"total_clicks":{},"total_cost":{:.2},"total_conversions":{:.0},"waste":{:.2}}}"#,
-                token_str, agg.query_count, agg.clicks, agg.cost, agg.conversions, agg.waste
-            );
-        }
-
-        let _ = cursor.write_str("]}");
-        cursor.pos
+        self.aggregate_fragmented_long_tail_micros(target_micros, output)
     }
 
-    /// Calculates budget lost when automated broad/phrase queries capture searches
-    /// that exist as exact match keywords at higher CPCs.
-    /// Matches normalized token hashes to achieve sub-10ms evaluation.
+    /// Exports fragmented long-tail root tokens (`<= 2` clicks) using `target_cpa_micros`.
+    pub fn aggregate_fragmented_long_tail_micros(
+        &self,
+        target_cpa_micros: i64,
+        output: &mut [u8],
+    ) -> usize {
+        self.long_tail
+            .export_json_with_target_cpa(target_cpa_micros, output)
+    }
+
+    /// Calculates budget lost when broad/phrase queries capture searches matching exact keywords
+    /// at higher CPCs, using integer micro-unit arithmetic.
     pub fn detect_match_type_dilution(&self, output: &mut [u8]) -> usize {
-        let mut diluted_items: Vec<DilutedQueryItem> = Vec::with_capacity(64);
-        let mut total_budget_lost = 0.0f64;
-        let mut total_diluted_clicks = 0u64;
-        let mut total_diluted_spend = 0.0f64;
-        let mut total_benchmark_spend = 0.0f64;
+        let mut diluted_items: Vec<DilutedQueryItem<'_>> = Vec::with_capacity(64);
+        let mut total_budget_lost_micros: i64 = 0;
+        let mut total_diluted_clicks: u64 = 0;
+        let mut total_diluted_spend_micros: i64 = 0;
+        let mut total_benchmark_spend_micros: i64 = 0;
 
         for (query, records) in &self.query_auction_map {
             let mut broad_clicks = 0u64;
-            let mut broad_cost = 0.0f64;
+            let mut broad_cost_micros = 0i64;
 
             for r in records {
                 if r.match_type != QueryMatchType::Exact {
                     broad_clicks += r.clicks;
-                    broad_cost += r.cost;
+                    broad_cost_micros += r.cost_micros;
                 }
             }
 
-            if broad_clicks == 0 || broad_cost <= 0.0 {
+            if broad_clicks == 0 || broad_cost_micros <= 0 {
                 continue;
             }
 
-            let broad_cpc = broad_cost / broad_clicks as f64;
+            let broad_cpc_micros = broad_cost_micros / broad_clicks as i64;
             let hash = compute_normalized_token_hash(query);
 
             if let Some(exact) = self.exact_benchmarks.get(&hash) {
-                let exact_cpc = if exact.clicks > 0 && exact.cost > 0.0 {
-                    exact.cost / exact.clicks as f64
+                let exact_cpc_micros = if exact.clicks > 0 && exact.cost_micros > 0 {
+                    exact.cost_micros / exact.clicks as i64
                 } else {
-                    exact.cost
+                    exact.cost_micros
                 };
 
-                if exact_cpc > 0.0 && broad_cpc > exact_cpc {
-                    let budget_lost = (broad_cpc - exact_cpc) * broad_clicks as f64;
-                    let cpc_inflation = broad_cpc / exact_cpc;
+                if exact_cpc_micros > 0 && broad_cpc_micros > exact_cpc_micros {
+                    let budget_lost_micros =
+                        (broad_cpc_micros - exact_cpc_micros) * broad_clicks as i64;
+                    let cpc_inflation = broad_cpc_micros as f64 / exact_cpc_micros as f64;
 
-                    total_budget_lost += budget_lost;
+                    total_budget_lost_micros += budget_lost_micros;
                     total_diluted_clicks += broad_clicks;
-                    total_diluted_spend += broad_cost;
-                    total_benchmark_spend += exact_cpc * broad_clicks as f64;
+                    total_diluted_spend_micros += broad_cost_micros;
+                    total_benchmark_spend_micros += exact_cpc_micros * broad_clicks as i64;
 
                     diluted_items.push(DilutedQueryItem {
                         query: query.as_ref(),
-                        broad_cpc,
-                        exact_cpc,
+                        broad_cpc_micros,
+                        exact_cpc_micros,
                         clicks: broad_clicks,
-                        budget_lost,
+                        budget_lost_micros,
                         cpc_inflation_ratio: cpc_inflation,
                     });
                 }
             }
         }
 
-        // Sort diluted items by budget lost descending
         diluted_items.sort_by(|a, b| {
-            b.budget_lost
-                .partial_cmp(&a.budget_lost)
-                .unwrap_or(core::cmp::Ordering::Equal)
+            b.budget_lost_micros
+                .cmp(&a.budget_lost_micros)
+                .then_with(|| a.query.cmp(b.query))
         });
 
-        let dilution_index = if self.aggregator.aggregated_cost > 0.0 {
-            (total_budget_lost / self.aggregator.aggregated_cost).min(1.0)
-        } else if total_diluted_spend > 0.0 {
-            (total_budget_lost / total_diluted_spend).min(1.0)
+        let dilution_index = if self.aggregator.aggregated_cost_micros > 0 {
+            (total_budget_lost_micros as f64 / self.aggregator.aggregated_cost_micros as f64)
+                .min(1.0)
+        } else if total_diluted_spend_micros > 0 {
+            (total_budget_lost_micros as f64 / total_diluted_spend_micros as f64).min(1.0)
         } else {
             0.0
         };
 
-        let avg_cpc_inflation = if total_benchmark_spend > 0.0 {
-            total_diluted_spend / total_benchmark_spend
+        let avg_cpc_inflation = if total_benchmark_spend_micros > 0 {
+            total_diluted_spend_micros as f64 / total_benchmark_spend_micros as f64
         } else if !diluted_items.is_empty() {
             diluted_items
                 .iter()
@@ -1199,35 +1204,19 @@ impl SieveEngine {
             1.0
         };
 
-        struct Cursor<'a> {
-            buf: &'a mut [u8],
-            pos: usize,
-        }
-
-        impl<'a> Write for Cursor<'a> {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let bytes = s.as_bytes();
-                let remaining = self.buf.len().saturating_sub(self.pos);
-                let to_copy = bytes.len().min(remaining);
-                self.buf[self.pos..self.pos + to_copy].copy_from_slice(&bytes[..to_copy]);
-                self.pos += to_copy;
-                Ok(())
-            }
-        }
-
-        let mut cursor = Cursor {
-            buf: output,
-            pos: 0,
-        };
+        let mut cursor = BufCursor { buf: output, pos: 0 };
         let _ = write!(
             cursor,
-            r#"{{"dilution_index":{:.4},"budget_lost":{:.2},"diluted_queries_count":{},"total_diluted_clicks":{},"diluted_spend":{:.2},"exact_benchmark_spend":{:.2},"average_cpc_inflation":{:.2},"items":["#,
+            r#"{{"dilution_index":{:.4},"budget_lost":{:.2},"budget_lost_micros":{},"diluted_queries_count":{},"total_diluted_clicks":{},"diluted_spend":{:.2},"diluted_spend_micros":{},"exact_benchmark_spend":{:.2},"exact_benchmark_spend_micros":{},"average_cpc_inflation":{:.2},"items":["#,
             dilution_index,
-            total_budget_lost,
+            total_budget_lost_micros as f64 / MICROS_PER_UNIT as f64,
+            total_budget_lost_micros,
             diluted_items.len(),
             total_diluted_clicks,
-            total_diluted_spend,
-            total_benchmark_spend,
+            total_diluted_spend_micros as f64 / MICROS_PER_UNIT as f64,
+            total_diluted_spend_micros,
+            total_benchmark_spend_micros as f64 / MICROS_PER_UNIT as f64,
+            total_benchmark_spend_micros,
             avg_cpc_inflation
         );
 
@@ -1238,8 +1227,16 @@ impl SieveEngine {
             let q_str = core::str::from_utf8(item.query).unwrap_or("");
             let _ = write!(
                 cursor,
-                r#"{{"query":"{}","broad_cpc":{:.2},"exact_cpc":{:.2},"clicks":{},"budget_lost":{:.2},"cpc_inflation_ratio":{:.2}}}"#,
-                q_str, item.broad_cpc, item.exact_cpc, item.clicks, item.budget_lost, item.cpc_inflation_ratio
+                r#"{{"query":"{}","broad_cpc":{:.2},"broad_cpc_micros":{},"exact_cpc":{:.2},"exact_cpc_micros":{},"clicks":{},"budget_lost":{:.2},"budget_lost_micros":{},"cpc_inflation_ratio":{:.2}}}"#,
+                q_str,
+                item.broad_cpc_micros as f64 / MICROS_PER_UNIT as f64,
+                item.broad_cpc_micros,
+                item.exact_cpc_micros as f64 / MICROS_PER_UNIT as f64,
+                item.exact_cpc_micros,
+                item.clicks,
+                item.budget_lost_micros as f64 / MICROS_PER_UNIT as f64,
+                item.budget_lost_micros,
+                item.cpc_inflation_ratio
             );
         }
 
@@ -1248,7 +1245,78 @@ impl SieveEngine {
     }
 }
 
-fn write_escaped_json_str<W: core::fmt::Write>(w: &mut W, bytes: &[u8]) {
+struct AggregatedQueryView<'a> {
+    query: &'a [u8],
+    first_campaign: &'a [u8],
+    first_adgroup: &'a [u8],
+    occurrence_count: u64,
+    total_clicks: u64,
+    total_cost_micros: i64,
+    total_conversions_micros: i64,
+    total_revenue_micros: i64,
+    has_collision: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DilutedQueryItem<'a> {
+    pub query: &'a [u8],
+    pub broad_cpc_micros: i64,
+    pub exact_cpc_micros: i64,
+    pub clicks: u64,
+    pub budget_lost_micros: i64,
+    pub cpc_inflation_ratio: f64,
+}
+
+#[inline(always)]
+fn resolve_match_type(
+    query_field: &[u8],
+    fields: &[&[u8]],
+    mapping: &SchemaMapping,
+) -> QueryMatchType {
+    if mapping.has_match_type && mapping.match_type_col < fields.len() {
+        let m = trim_quotes(fields[mapping.match_type_col]);
+        if contains_ignore_case(m, b"exact") {
+            return QueryMatchType::Exact;
+        } else if contains_ignore_case(m, b"phrase") {
+            return QueryMatchType::Phrase;
+        } else if contains_ignore_case(m, b"broad") {
+            return QueryMatchType::Broad;
+        }
+    }
+    if query_field.starts_with(b"[") && query_field.ends_with(b"]") {
+        QueryMatchType::Exact
+    } else if query_field.starts_with(b"\"") && query_field.ends_with(b"\"") {
+        QueryMatchType::Phrase
+    } else {
+        QueryMatchType::Broad
+    }
+}
+
+#[inline]
+fn normalize_query_bytes(raw: &[u8], out: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    let mut prev_space = true;
+    for &b in raw {
+        let is_ws = b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+        if is_ws {
+            if !prev_space && pos < out.len() {
+                out[pos] = b' ';
+                pos += 1;
+                prev_space = true;
+            }
+        } else if pos < out.len() {
+            out[pos] = b.to_ascii_lowercase();
+            pos += 1;
+            prev_space = false;
+        }
+    }
+    while pos > 0 && out[pos - 1] == b' ' {
+        pos -= 1;
+    }
+    pos
+}
+
+fn write_escaped_json_str<W: Write>(w: &mut W, bytes: &[u8]) {
     let s = core::str::from_utf8(bytes).unwrap_or("");
     for c in s.chars() {
         match c {
@@ -1304,16 +1372,26 @@ fn is_column_header_line(line: &[u8], delim: u8) -> bool {
     has_query && has_metric_or_campaign
 }
 
-/// Splits a CSV/TSV row into field byte slices using memchr.
+/// Splits a CSV/TSV row into field byte slices using `memchr`, supporting escaped `""` quotes.
 #[inline(always)]
 fn split_fields<'a>(mut line: &'a [u8], delim: u8, fields: &mut [&'a [u8]; 32]) -> usize {
     let mut count = 0;
     while !line.is_empty() && count < fields.len() {
         if line[0] == b'"' {
             line = &line[1..];
-            let end = match memchr::memchr(b'"', line) {
-                Some(p) => p,
-                None => line.len(),
+            let mut search_pos = 0;
+            let end = loop {
+                match memchr::memchr(b'"', &line[search_pos..]) {
+                    Some(rel) => {
+                        let abs = search_pos + rel;
+                        if abs + 1 < line.len() && line[abs + 1] == b'"' {
+                            search_pos = abs + 2;
+                        } else {
+                            break abs;
+                        }
+                    }
+                    None => break line.len(),
+                }
             };
             fields[count] = &line[..end];
             count += 1;
@@ -1322,10 +1400,7 @@ fn split_fields<'a>(mut line: &'a [u8], delim: u8, fields: &mut [&'a [u8]; 32]) 
                 line = &line[1..];
             }
         } else {
-            let end = match memchr::memchr(delim, line) {
-                Some(p) => p,
-                None => line.len(),
-            };
+            let end = memchr::memchr(delim, line).unwrap_or(line.len());
             fields[count] = &line[..end];
             count += 1;
             line = if end < line.len() { &line[end + 1..] } else { &[] };
@@ -1349,27 +1424,7 @@ fn trim_quotes(field: &[u8]) -> &[u8] {
     slice
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct LongTailRootAggregate {
-    pub query_count: u64,
-    pub clicks: u64,
-    pub cost: f64,
-    pub conversions: f64,
-    pub waste: f64,
-}
-
-#[derive(Clone, Debug)]
-pub struct DilutedQueryItem<'a> {
-    pub query: &'a [u8],
-    pub broad_cpc: f64,
-    pub exact_cpc: f64,
-    pub clicks: u64,
-    pub budget_lost: f64,
-    pub cpc_inflation_ratio: f64,
-}
-
 /// Computes a 64-bit deterministic hash over normalized tokens.
-/// Ignores brackets, quotes, case, and extra whitespace so exact/broad variants match O(1).
 #[inline(always)]
 pub fn compute_normalized_token_hash(raw: &[u8]) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
@@ -1394,7 +1449,9 @@ pub fn strip_match_syntax(field: &[u8]) -> &[u8] {
     while s.ends_with(b" ") || s.ends_with(b"\t") {
         s = &s[..s.len() - 1];
     }
-    if s.len() >= 2 && ((s[0] == b'[' && s[s.len() - 1] == b']') || (s[0] == b'"' && s[s.len() - 1] == b'"')) {
+    if s.len() >= 2
+        && ((s[0] == b'[' && s[s.len() - 1] == b']') || (s[0] == b'"' && s[s.len() - 1] == b'"'))
+    {
         s = &s[1..s.len() - 1];
     }
     trim_quotes(s)
@@ -1424,13 +1481,12 @@ mod tests {
     #[test]
     fn test_fragmented_long_tail_aggregator() {
         let mut engine = SieveEngine::new();
-        // Ingest queries with <= 2 clicks sharing root tokens "free" and "pdf"
         let csv = [
             "Search term,Clicks,Cost,Conversions",
             "free manual download,1,5.00,0",
             "free pdf guide,2,7.50,0",
             "pdf software sample,1,4.00,0",
-            "best converting query,50,150.00,10", // High clicks -> NOT in long tail
+            "best converting query,50,150.00,10",
         ]
         .join("\n");
 
@@ -1444,12 +1500,9 @@ mod tests {
         let json = core::str::from_utf8(&out[..len]).unwrap();
         assert!(json.contains(r#""total_long_tail_queries":3"#));
         assert!(json.contains(r#""total_long_tail_clicks":4"#));
-        // Shared root token "free" appears in 2 queries ("free manual download", "free pdf guide"), waste = 12.50
         assert!(json.contains(r#""token":"free""#));
         assert!(json.contains(r#""query_count":2"#));
-        // Shared root token "pdf" appears in 2 queries ("free pdf guide", "pdf software sample"), waste = 11.50
         assert!(json.contains(r#""token":"pdf""#));
-        // "best converting query" must NOT be in long-tail
         assert!(!json.contains("converting"));
     }
 
@@ -1458,8 +1511,8 @@ mod tests {
         let mut engine = SieveEngine::new();
         let csv = [
             "Search term,Match type,Campaign,Ad group,Clicks,Cost,Conversions",
-            "\"running shoes\",Exact,Exact_Campaign,Exact_Adgroup,50,\"60.00\",5", // Exact CPC = $1.20
-            "\"running shoes\",Broad,Broad_Campaign,Broad_Adgroup,80,\"200.00\",2", // Broad CPC = $2.50
+            "\"running shoes\",Exact,Exact_Campaign,Exact_Adgroup,50,\"60.00\",5",
+            "\"running shoes\",Broad,Broad_Campaign,Broad_Adgroup,80,\"200.00\",2",
             "\"unrelated search\",Broad,Broad_Campaign,Broad_Adgroup,20,\"40.00\",1",
         ]
         .join("\n");
@@ -1472,7 +1525,6 @@ mod tests {
         assert!(len > 0);
 
         let json = core::str::from_utf8(&out[..len]).unwrap();
-        // Budget lost for "running shoes": (2.50 - 1.20) * 80 = 104.00
         assert!(json.contains(r#""budget_lost":104.00"#));
         assert!(json.contains(r#""diluted_queries_count":1"#));
         assert!(json.contains(r#""total_diluted_clicks":80"#));
@@ -1498,7 +1550,6 @@ mod tests {
         let bytes_written = engine.export_columnar_records(&mut out);
         assert!(bytes_written > 80);
 
-        // Check magic and version
         let magic = u32::from_le_bytes(out[0..4].try_into().unwrap());
         let version = u32::from_le_bytes(out[4..8].try_into().unwrap());
         let row_count = u32::from_le_bytes(out[8..12].try_into().unwrap());
@@ -1506,5 +1557,129 @@ mod tests {
         assert_eq!(magic, 0x53494556);
         assert_eq!(version, 1);
         assert_eq!(row_count, 2);
+
+        let clicks_pos = u32::from_le_bytes(out[60..64].try_into().unwrap()) as usize;
+        let cost_pos = u32::from_le_bytes(out[64..68].try_into().unwrap()) as usize;
+        let c0_clicks = u64::from_le_bytes(out[clicks_pos..clicks_pos + 8].try_into().unwrap());
+        let c0_cost_micros = i64::from_le_bytes(out[cost_pos..cost_pos + 8].try_into().unwrap());
+        assert_eq!(c0_clicks, 15);
+        assert_eq!(c0_cost_micros, 45_500_000);
+    }
+
+    #[test]
+    fn test_defect04_05_06_multichunk_and_100k_forensic_audit() {
+        let sample = concat!(
+            "Search terms report\n",
+            "\"December 1, 2026 - December 30, 2026\"\n",
+            "Search term,Match type,Campaign,Ad group,Impressions,Clicks,Cost,Conversions\n",
+            "running shoes consumer reports,Broad,C1,AG1,100,10,12.34,0\n",
+            "running shoes consumer reports,Phrase,C2,AG2,50,5,7.66,0\n"
+        );
+        let bytes = sample.as_bytes();
+        let mut single = SieveEngine::new();
+        assert_eq!(single.ingest_chunk(bytes, true), 0);
+
+        let mut chunked = SieveEngine::new();
+        assert_eq!(chunked.ingest_chunk(&bytes[..25], false), 0);
+        assert_eq!(chunked.ingest_chunk(&bytes[25..95], false), 0);
+        assert_eq!(chunked.ingest_chunk(&bytes[95..160], false), 0);
+        assert_eq!(chunked.ingest_chunk(&bytes[160..], true), 0);
+
+        assert_eq!(single.raw_rows_evaluated, 2);
+        assert_eq!(chunked.raw_rows_evaluated, 2);
+        assert_eq!(chunked.aggregator.aggregated_cost_micros, 20_000_000);
+        assert_eq!(
+            single.aggregator.aggregated_cost_micros,
+            chunked.aggregator.aggregated_cost_micros
+        );
+
+        let mut out_single = vec![0u8; 4096];
+        let mut out_chunked = vec![0u8; 4096];
+        let len_s = single.export_query_records(&mut out_single);
+        let len_c = chunked.export_query_records(&mut out_chunked);
+        assert_eq!(&out_single[..len_s], &out_chunked[..len_c]);
+
+        let csv_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/google_ads_search_terms_100k.csv"
+        );
+        let csv_bytes = std::fs::read(csv_path).expect("100k csv fixture must exist");
+
+        let mut eng_single = SieveEngine::new();
+        assert_eq!(eng_single.ingest_chunk(&csv_bytes, true), 0);
+
+        let mut eng_multi = SieveEngine::new();
+        let chunk_size = 16 * 1024;
+        let total = csv_bytes.len();
+        let mut offset = 0;
+        while offset < total {
+            let end = (offset + chunk_size).min(total);
+            let is_final = end == total;
+            assert_eq!(eng_multi.ingest_chunk(&csv_bytes[offset..end], is_final), 0);
+            offset = end;
+        }
+
+        assert_eq!(eng_single.raw_rows_evaluated, 100_000);
+        assert_eq!(eng_multi.raw_rows_evaluated, 100_000);
+        assert_eq!(eng_single.aggregator.aggregated_clicks, 2_724_625);
+        assert_eq!(eng_multi.aggregator.aggregated_clicks, 2_724_625);
+        assert_eq!(eng_single.aggregator.aggregated_cost_micros, 5_335_509_900_000);
+        assert_eq!(eng_multi.aggregator.aggregated_cost_micros, 5_335_509_900_000);
+        assert_eq!(
+            eng_single.aggregator.aggregated_conversions_micros,
+            126_461_700_000
+        );
+        assert_eq!(
+            eng_multi.aggregator.aggregated_conversions_micros,
+            126_461_700_000
+        );
+
+        let rscr = eng_multi
+            .query_auction_map
+            .get(b"running shoes consumer reports".as_slice())
+            .expect("running shoes consumer reports must exist");
+        let rscr_rows: u64 = rscr.iter().map(|r| r.row_count).sum();
+        let rscr_clicks: u64 = rscr.iter().map(|r| r.clicks).sum();
+        let rscr_cost_micros: i64 = rscr.iter().map(|r| r.cost_micros).sum();
+        assert_eq!(rscr_rows, 47);
+        assert_eq!(rscr_clicks, 1_309);
+        assert_eq!(rscr_cost_micros, 4_369_010_000);
+
+        let mut lt_single = vec![0u8; 64 * 1024];
+        let mut lt_multi = vec![0u8; 64 * 1024];
+        let lt_len_s = eng_single.aggregate_fragmented_long_tail_micros(50_000_000, &mut lt_single);
+        let lt_len_m = eng_multi.aggregate_fragmented_long_tail_micros(50_000_000, &mut lt_multi);
+        assert_eq!(&lt_single[..lt_len_s], &lt_multi[..lt_len_m]);
+        let lt_json = core::str::from_utf8(&lt_multi[..lt_len_m]).unwrap();
+        assert!(lt_json.contains(r#""total_long_tail_queries":45000"#));
+        assert!(lt_json.contains(r#""total_long_tail_clicks":53982"#));
+        assert!(lt_json.contains(r#""total_long_tail_cost_micros":72497890000"#));
+        assert!(!lt_json.contains(r#""token":"to""#));
+        assert!(!lt_json.contains(r#""token":"how""#));
+        assert!(!lt_json.contains(r#""token":"get""#));
+        assert!(lt_json.contains(r#""token":"free""#));
+    }
+
+    #[test]
+    fn test_edge_cases_utf16le_bom_multichunk_and_zero_spend_rows() {
+        // UTF-16LE BOM + multi-line Google Ads data split mid-code-unit
+        let csv_str = "Search term,Campaign,Ad group,Clicks,Cost,Conversions\nzero spend query,C1,AG1,0,0.00,0.00\nzero conv query,C1,AG1,5,12.50,0.00\n";
+        let mut utf16 = Vec::with_capacity(2 + csv_str.len() * 2);
+        utf16.extend_from_slice(&[0xFF, 0xFE]);
+        for b in csv_str.bytes() {
+            utf16.push(b);
+            utf16.push(0);
+        }
+
+        let mut engine = SieveEngine::new();
+        // Split at odd byte index (mid UTF-16LE code unit) and mid-line
+        assert_eq!(engine.ingest_chunk(&utf16[..15], false), 0);
+        assert_eq!(engine.ingest_chunk(&utf16[15..63], false), 0);
+        assert_eq!(engine.ingest_chunk(&utf16[63..], true), 0);
+
+        assert_eq!(engine.raw_rows_evaluated, 2);
+        assert_eq!(engine.aggregator.aggregated_clicks, 5);
+        assert_eq!(engine.aggregator.aggregated_cost_micros, 12_500_000);
+        assert_eq!(engine.aggregator.aggregated_conversions_micros, 0);
     }
 }

@@ -6,6 +6,73 @@
 //! - Computes the boundary delta between converting median CPC and non-converting median CPC.
 //! - Zero division-by-zero, Zero NaN, Zero Infinity.
 
+/// Evaluated CPC distribution and elasticity boundaries in integer micro-units.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CpcElasticityMicrosResult {
+    pub converting_median_cpc_micros: i64,
+    pub non_converting_median_cpc_micros: i64,
+    pub boundary_delta_micros: i64,
+    pub elasticity_index: f64,
+    pub optimal_bid_ceiling_micros: i64,
+}
+
+/// Computes median from an `i64` micro-unit slice, ignoring negative entries.
+pub fn calculate_median_micros(values: &[i64]) -> i64 {
+    let mut valid: Vec<i64> = values.iter().copied().filter(|&v| v >= 0).collect();
+    if valid.is_empty() {
+        return 0;
+    }
+    valid.sort_unstable();
+    let len = valid.len();
+    if len % 2 == 1 {
+        valid[len / 2]
+    } else {
+        (valid[len / 2 - 1] + valid[len / 2]) / 2
+    }
+}
+
+/// Evaluates CPC distributions and elasticity boundaries using integer micro-units.
+pub fn calculate_cpc_elasticity_micros(
+    converting_cpcs_micros: &[i64],
+    non_converting_cpcs_micros: &[i64],
+    target_cpa_micros: i64,
+) -> CpcElasticityMicrosResult {
+    let safe_target = target_cpa_micros.max(0);
+    let converting_median = calculate_median_micros(converting_cpcs_micros);
+    let non_converting_median = calculate_median_micros(non_converting_cpcs_micros);
+    let boundary_delta = (converting_median - non_converting_median).max(0);
+
+    let elasticity_index = if non_converting_median > 0 {
+        ((converting_median as f64) / (non_converting_median as f64)).clamp(0.0, 100.0)
+    } else if converting_median > 0 {
+        2.0
+    } else {
+        1.0
+    };
+
+    let optimal_bid_ceiling_micros = if converting_median > 0 {
+        let boosted = (converting_median * 115) / 100;
+        let cap = safe_target / 4;
+        if cap > 0 {
+            boosted.min(cap)
+        } else {
+            boosted
+        }
+    } else if safe_target > 0 {
+        safe_target / 20
+    } else {
+        0
+    };
+
+    CpcElasticityMicrosResult {
+        converting_median_cpc_micros: converting_median,
+        non_converting_median_cpc_micros: non_converting_median,
+        boundary_delta_micros: boundary_delta,
+        elasticity_index,
+        optimal_bid_ceiling_micros,
+    }
+}
+
 /// Evaluated CPC distribution and elasticity boundaries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CpcElasticityResult {

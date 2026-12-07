@@ -38,6 +38,8 @@ impl CurrencySymbol {
     }
 }
 
+pub const MICROS_PER_UNIT: i64 = 1_000_000;
+
 #[derive(Copy, Clone, Debug)]
 pub struct SchemaMapping {
     pub schema: PlatformSchema,
@@ -45,6 +47,8 @@ pub struct SchemaMapping {
     pub clicks_col: usize,
     pub cost_col: usize,
     pub conversions_col: usize,
+    pub revenue_col: usize,
+    pub has_revenue: bool,
     pub campaign_col: usize,
     pub adgroup_col: usize,
     pub has_campaign: bool,
@@ -61,6 +65,8 @@ impl Default for SchemaMapping {
             clicks_col: 1,
             cost_col: 2,
             conversions_col: 3,
+            revenue_col: usize::MAX,
+            has_revenue: false,
             campaign_col: usize::MAX,
             adgroup_col: usize::MAX,
             has_campaign: false,
@@ -415,6 +421,15 @@ pub fn resolve_schema_mapping(fields: &[&[u8]]) -> SchemaMapping {
             mapping.match_type_col = idx;
             mapping.has_match_type = true;
         }
+
+        if contains_ignore_case(field, b"conv. value")
+            || contains_ignore_case(field, b"conversion value")
+            || equals_ignore_case(field, b"revenue")
+            || contains_ignore_case(field, b"7 day total sales")
+        {
+            mapping.revenue_col = idx;
+            mapping.has_revenue = true;
+        }
     }
 
     mapping
@@ -602,6 +617,181 @@ fn strip_currency_and_spaces(mut input: &[u8]) -> &[u8] {
     input
 }
 
+/// Parses a localized currency or decimal byte slice directly into integer `i64` micro-units
+/// (`1_000_000` per currency unit) with zero `f64` intermediate arithmetic.
+#[inline]
+pub fn parse_localized_micros(mut input: &[u8]) -> i64 {
+    while let Some(&b) = input.first() {
+        if b == b' ' || b == b'\t' || b == b'"' || b == b'\'' {
+            input = &input[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = input.last() {
+        if b == b' ' || b == b'\t' || b == b'"' || b == b'\'' {
+            input = &input[..input.len() - 1];
+        } else {
+            break;
+        }
+    }
+
+    let mut paren_neg = false;
+    if input.len() >= 2 && input[0] == b'(' && input[input.len() - 1] == b')' {
+        paren_neg = true;
+        input = &input[1..input.len() - 1];
+    }
+
+    input = strip_currency_and_spaces(input);
+    if input.is_empty() {
+        return 0;
+    }
+
+    let mut is_neg = paren_neg;
+    if input[0] == b'-' {
+        is_neg = !is_neg;
+        input = &input[1..];
+        input = strip_currency_and_spaces(input);
+    } else if input[0] == b'+' {
+        input = &input[1..];
+        input = strip_currency_and_spaces(input);
+    }
+
+    if input.is_empty() {
+        return 0;
+    }
+
+    // Fast-path: digits and optional single '.'
+    let mut is_simple = true;
+    let mut dot_pos = None;
+    for (i, &b) in input.iter().enumerate() {
+        if b.is_ascii_digit() {
+            continue;
+        } else if b == b'.' && dot_pos.is_none() {
+            dot_pos = Some(i);
+        } else {
+            is_simple = false;
+            break;
+        }
+    }
+
+    if is_simple {
+        let (int_slice, frac_slice) = match dot_pos {
+            Some(pos) => (&input[..pos], &input[pos + 1..]),
+            None => (input, &[][..]),
+        };
+        let mut int_val: i64 = 0;
+        for &b in int_slice {
+            int_val = int_val.saturating_mul(10).saturating_add((b - b'0') as i64);
+        }
+        let mut frac_val: i64 = 0;
+        let mut scale: i64 = 100_000;
+        for (idx, &b) in frac_slice.iter().enumerate() {
+            let d = (b - b'0') as i64;
+            if idx < 6 {
+                frac_val += d * scale;
+                scale /= 10;
+            } else if idx == 6 && d >= 5 {
+                frac_val += 1;
+                break;
+            } else {
+                break;
+            }
+        }
+        let mag = int_val.saturating_mul(MICROS_PER_UNIT).saturating_add(frac_val);
+        return if is_neg { -mag } else { mag };
+    }
+
+    // Localized fallback (thousands separators, comma decimals)
+    let mut buf = [0u8; 64];
+    let mut len = 0;
+    let mut comma_count = 0usize;
+    let mut dot_count = 0usize;
+    let mut last_comma_idx = 0usize;
+    let mut last_dot_idx = 0usize;
+
+    for &b in input {
+        if b.is_ascii_digit() {
+            if len < buf.len() {
+                buf[len] = b;
+                len += 1;
+            }
+        } else if b == b',' {
+            comma_count += 1;
+            last_comma_idx = len;
+            if len < buf.len() {
+                buf[len] = b',';
+                len += 1;
+            }
+        } else if b == b'.' {
+            dot_count += 1;
+            last_dot_idx = len;
+            if len < buf.len() {
+                buf[len] = b'.';
+                len += 1;
+            }
+        }
+    }
+
+    if len == 0 {
+        return 0;
+    }
+
+    let is_comma_decimal = if comma_count > 0 && dot_count > 0 {
+        last_comma_idx > last_dot_idx
+    } else if comma_count == 1 && dot_count == 0 {
+        let digits_after_comma = len - 1 - last_comma_idx;
+        digits_after_comma == 1 || digits_after_comma == 2
+    } else {
+        false
+    };
+
+    let mut int_val: i64 = 0;
+    let mut frac_val: i64 = 0;
+    let mut scale: i64 = 100_000;
+    let mut in_fraction = false;
+    let mut frac_idx = 0usize;
+
+    for &b in &buf[..len] {
+        if b.is_ascii_digit() {
+            let d = (b - b'0') as i64;
+            if !in_fraction {
+                int_val = int_val.saturating_mul(10).saturating_add(d);
+            } else if frac_idx < 6 {
+                frac_val += d * scale;
+                scale /= 10;
+                frac_idx += 1;
+            } else if frac_idx == 6 && d >= 5 {
+                frac_val += 1;
+                frac_idx += 1;
+            }
+        } else if (b == b',' && is_comma_decimal) || (b == b'.' && !is_comma_decimal) {
+            in_fraction = true;
+        }
+    }
+
+    let mag = int_val.saturating_mul(MICROS_PER_UNIT).saturating_add(frac_val);
+    if is_neg { -mag } else { mag }
+}
+
+/// Parses an integer click/impression count directly into `u64`, ignoring commas and whitespace.
+#[inline]
+pub fn parse_clicks_u64(input: &[u8]) -> u64 {
+    let mut val: u64 = 0;
+    let mut saw_digit = false;
+    for &b in input {
+        if b.is_ascii_digit() {
+            saw_digit = true;
+            val = val.saturating_mul(10).saturating_add((b - b'0') as u64);
+        } else if b == b'.' && saw_digit {
+            break;
+        } else if b == b'-' && !saw_digit {
+            return 0;
+        }
+    }
+    val
+}
+
 /// Parses a localized numeric or currency byte slice into an f64.
 /// Handles: "$1,234.56", "₹1,23,456.78", "12,50 €", "£120.00", "¥12,450", "1 234,56", "24.50", "12", etc.
 /// Strict zero dynamic allocations.
@@ -767,5 +957,26 @@ mod tests {
         assert_eq!(parse_localized_number("₹1,234.56".as_bytes()), 1234.56);
         assert_eq!(parse_localized_number("$99.95".as_bytes()), 99.95);
         assert_eq!(parse_localized_number(b""), 0.0);
+    }
+
+    #[test]
+    fn test_parse_localized_micros_exact_precision() {
+        assert_eq!(parse_localized_micros(b"5,335,509.90"), 5_335_509_900_000);
+        assert_eq!(parse_localized_micros("12,50 €".as_bytes()), 12_500_000);
+        assert_eq!(parse_localized_micros("₹1,23,456.78".as_bytes()), 123_456_780_000);
+        assert_eq!(parse_localized_micros("¥12,450".as_bytes()), 12_450_000_000);
+        assert_eq!(parse_localized_micros(b"175.5285"), 175_528_500);
+        assert_eq!(parse_localized_micros(b"0.015"), 15_000);
+        assert_eq!(parse_localized_micros(b"0.33"), 330_000);
+        assert_eq!(parse_localized_micros(b"--"), 0);
+        assert_eq!(parse_localized_micros(b"-42.10"), -42_100_000);
+        assert_eq!(parse_localized_micros(b"($12.34)"), -12_340_000);
+
+        // Zero IEEE-754 drift across 100,000 additions of $0.01
+        let mut sum: i64 = 0;
+        for _ in 0..100_000 {
+            sum += parse_localized_micros(b"$0.01");
+        }
+        assert_eq!(sum, 1_000_000_000);
     }
 }

@@ -9,6 +9,9 @@ use hashbrown::HashMap;
 
 pub struct SafeTerm {
     pub raw: Box<[u8]>,
+    pub normalized: Box<[u8]>,
+    pub tokens: Box<[Box<[u8]>]>,
+    pub conversions_micros: i64,
     pub conversions: f64,
     pub token_count: usize,
 }
@@ -16,6 +19,7 @@ pub struct SafeTerm {
 pub struct SafeListIndex {
     pub terms: Vec<SafeTerm>,
     pub inverted_index: HashMap<Box<[u8]>, Vec<u32>>,
+    pub exact_lookup: HashMap<Box<[u8]>, u32>,
 }
 
 impl Default for SafeListIndex {
@@ -29,41 +33,74 @@ impl SafeListIndex {
         Self {
             terms: Vec::with_capacity(1024),
             inverted_index: HashMap::with_capacity(4096),
+            exact_lookup: HashMap::with_capacity(1024),
         }
     }
 
     pub fn reset(&mut self) {
         self.terms.clear();
         self.inverted_index.clear();
+        self.exact_lookup.clear();
     }
 
     /// Adds a converting query/n-gram to the safe list and updates the inverted index.
     pub fn add_safe_term(&mut self, term: &[u8], conversions: f64) {
-        if term.is_empty() {
+        if !conversions.is_finite() || conversions <= 0.0 {
+            return;
+        }
+        let conv_micros = (conversions * 1_000_000.0).round() as i64;
+        self.add_safe_term_micros(term, conv_micros);
+    }
+
+    /// Adds a converting query/n-gram with integer micro-unit conversions (`1_000_000` per conversion).
+    pub fn add_safe_term_micros(&mut self, term: &[u8], conversions_micros: i64) {
+        if term.is_empty() || conversions_micros <= 0 {
+            return;
+        }
+
+        let mut ordered_tokens: Vec<Box<[u8]>> = Vec::with_capacity(8);
+        let mut unique_tokens: Vec<Box<[u8]>> = Vec::with_capacity(8);
+        let mut norm_bytes: Vec<u8> = Vec::with_capacity(term.len());
+
+        split_words(term, |w| {
+            let boxed: Box<[u8]> = Box::from(w);
+            if !norm_bytes.is_empty() {
+                norm_bytes.push(b' ');
+            }
+            norm_bytes.extend_from_slice(w);
+            if !unique_tokens.iter().any(|existing| existing.as_ref() == w) {
+                unique_tokens.push(boxed.clone());
+            }
+            ordered_tokens.push(boxed);
+        });
+
+        if ordered_tokens.is_empty() {
+            return;
+        }
+
+        let normalized: Box<[u8]> = norm_bytes.into_boxed_slice();
+        if let Some(&existing_idx) = self.exact_lookup.get(&normalized) {
+            if let Some(existing) = self.terms.get_mut(existing_idx as usize) {
+                existing.conversions_micros = existing.conversions_micros.saturating_add(conversions_micros);
+                existing.conversions = existing.conversions_micros as f64 / 1_000_000.0;
+            }
             return;
         }
 
         let term_idx = self.terms.len() as u32;
-        let mut words: Vec<Box<[u8]>> = Vec::with_capacity(8);
+        let token_count = unique_tokens.len();
 
-        split_words(term, |w| {
-            if !words.iter().any(|existing| existing.as_ref() == w) {
-                words.push(Box::from(w));
-            }
-        });
-
-        let token_count = words.len();
-
-        for w in words {
-            self.inverted_index
-                .entry(w)
-                .or_default()
-                .push(term_idx);
+        for w in unique_tokens {
+            self.inverted_index.entry(w).or_default().push(term_idx);
         }
 
+        self.exact_lookup.insert(normalized.clone(), term_idx);
         self.terms.push(SafeTerm {
             raw: Box::from(term),
-            conversions,
+            normalized,
+            tokens: ordered_tokens.into_boxed_slice(),
+            conversions_micros,
+            conversions: conversions_micros as f64 / 1_000_000.0,
             token_count,
         });
     }
@@ -80,8 +117,8 @@ where
     let mut word_start = 0;
 
     for (i, &b) in input.iter().enumerate() {
-        let is_sep = b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' || b == b'"' || b == b'[' || b == b']';
-        if !is_sep {
+        let is_word = b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+        if is_word {
             if !in_word {
                 in_word = true;
                 word_start = i;
