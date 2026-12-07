@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SieveWasmBridge, SieveWasmError, parseColumnarBuffer } from "../../src/sieve.ts";
+import { SieveStreamingSession } from "../../src/sieve_session.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Canonical WASM artifact in Public/, with fallback to freshly built wasm-pack output
@@ -503,5 +505,162 @@ test("Quality Audit: Zero Allocation Leaks under 900,000 Synthetic Rows", async 
   } finally {
     exports.engine_free(engine);
   }
+});
+
+test("SieveStreamingSession: 100k CSV multi-chunk ingestion, 0x53494556 columnar export, exact micros & idempotent destroy", async () => {
+  let wasmBuffer: Buffer;
+  try {
+    wasmBuffer = await fs.readFile(canonicalWasmPath);
+  } catch {
+    wasmBuffer = await fs.readFile(pkgWasmPath);
+  }
+  const bridge = await SieveWasmBridge.init(new Uint8Array(wasmBuffer));
+  const csvPath = path.resolve(__dirname, "../google_ads_search_terms_100k.csv");
+  const csvBytes = new Uint8Array(await fs.readFile(csvPath));
+
+  const session: SieveStreamingSession = bridge.createSession();
+  try {
+    const chunkSize = 4 * 1024 * 1024;
+    for (let offset = 0; offset < csvBytes.length; offset += chunkSize) {
+      const end = Math.min(offset + chunkSize, csvBytes.length);
+      const isFinal = end === csvBytes.length;
+      const status = session.ingestChunk(csvBytes.subarray(offset, end), isFinal);
+      assert.strictEqual(status, 0, "Streaming chunk ingestion must succeed");
+    }
+
+    assert.strictEqual(session.getRawRowsEvaluated(), 100_000n, "Must evaluate exact 100,000 rows");
+
+    const gapMicros = session.getReportingGapMicros();
+    assert.strictEqual(gapMicros.aggregatedClicks, 2_724_625n, "Exact aggregated clicks");
+    assert.strictEqual(gapMicros.aggregatedCostMicros, 5_335_509_900_000n, "Exact $5,335,509.90 spend in micros");
+
+    // 0x53494556 Binary Columnar Export reconciliation
+    const columnarBuf = session.exportColumnarBuffer();
+    const parsed = parseColumnarBuffer(columnarBuf);
+    assert.strictEqual(parsed.magic, 0x53494556);
+    assert.strictEqual(parsed.version, 1);
+    assert.strictEqual(parsed.rowCount, session.getUniqueQueryCount());
+
+    let colClicks = 0n;
+    let colCostMicros = 0n;
+    let colConversions = 0;
+    for (let i = 0; i < parsed.rowCount; i++) {
+      colClicks += parsed.clicks[i];
+      colCostMicros += parsed.costMicros[i];
+      colConversions += parsed.conversions[i];
+    }
+    assert.strictEqual(colClicks, 2_724_625n, "Columnar clicks must reconcile");
+    assert.strictEqual(colCostMicros, 5_335_509_900_000n, "Columnar cost_micros must reconcile to exact micro-units");
+    assert.strictEqual(Math.round(colConversions * 100), 12_646_170, "Columnar conversions must reconcile to 126,461.70");
+
+    // Query records export
+    const queryRecords = session.exportQueryRecords();
+    assert.strictEqual(queryRecords.length, parsed.rowCount);
+    const rscr = queryRecords.find((r) => r.query === "running shoes consumer reports");
+    assert.ok(rscr, "Normalized query 'running shoes consumer reports' must exist");
+    assert.strictEqual(rscr.occurrence_count, 47);
+    assert.strictEqual(rscr.clicks, 1_309);
+    assert.strictEqual(rscr.cost_micros, 4_369_010_000);
+
+    // N-gram export
+    const unigrams = session.exportNgramMetrics(1);
+    assert.ok(unigrams.length > 0, "Must export unigram metrics");
+
+    // Long-tail export: 45,000 queries, $72,497.89
+    const longTail = session.exportLongTail(50.0);
+    assert.strictEqual(longTail.total_long_tail_queries, 45_000);
+    assert.strictEqual(longTail.total_long_tail_clicks, 53_982);
+    assert.strictEqual(longTail.total_long_tail_cost_micros, 72_497_890_000);
+    assert.strictEqual(longTail.root_tokens.find((t) => t.token === "to"), undefined);
+    assert.strictEqual(longTail.root_tokens.find((t) => t.token === "how"), undefined);
+    assert.ok(longTail.root_tokens.find((t) => t.token === "free"), "Non-stopword root 'free' must exist");
+
+    // Dilution & auction collision exports
+    const dilution = session.exportDilution();
+    assert.ok(typeof dilution.dilution_index === "number");
+    assert.ok(Array.isArray(session.detectAuctionCollisions()));
+    assert.ok(Array.isArray(session.detectPmaxCannibalization()));
+  } finally {
+    // Idempotent destroy
+    session.destroy();
+    session.destroy();
+  }
+
+  // Deterministic lifecycle error after destroy()
+  assert.throws(
+    () => session.processChunk(new Uint8Array([1, 2, 3]), true),
+    (err: unknown) => err instanceof SieveWasmError && err.code === "SESSION_LIFECYCLE_ERROR"
+  );
+  assert.throws(
+    () => session.ingestChunk(new Uint8Array([1, 2, 3]), true),
+    (err: unknown) => err instanceof SieveWasmError && err.code === "SESSION_LIFECYCLE_ERROR"
+  );
+});
+
+test("SieveStreamingSession: 16 MB boundary chunking & zero memory leak across repeated sessions", async () => {
+  let wasmBuffer: Buffer;
+  try {
+    wasmBuffer = await fs.readFile(canonicalWasmPath);
+  } catch {
+    wasmBuffer = await fs.readFile(pkgWasmPath);
+  }
+  const bridge = await SieveWasmBridge.init(new Uint8Array(wasmBuffer));
+  const csvPath = path.resolve(__dirname, "../google_ads_search_terms_100k.csv");
+  const csvBytes = new Uint8Array(await fs.readFile(csvPath));
+
+  const header = bridge.encodeUtf8("Search keyword,Clicks,Cost,Conversions\n");
+  const row = bridge.encodeUtf8('"running shoe deal",4,"8.50",1\n');
+  const targetBytes = 17 * 1024 * 1024;
+  const rowsCount = Math.floor((targetBytes - header.length) / row.length);
+  const payload = new Uint8Array(header.length + rowsCount * row.length);
+  payload.set(header, 0);
+  let pos = header.length;
+  for (let i = 0; i < rowsCount; i++) {
+    payload.set(row, pos);
+    pos += row.length;
+  }
+
+  const chunkBoundary = 16 * 1024 * 1024;
+  const s1 = bridge.createSession();
+  try {
+    assert.strictEqual(s1.ingestChunk(payload.subarray(0, chunkBoundary), false), 0);
+    assert.strictEqual(s1.ingestChunk(payload.subarray(chunkBoundary), true), 0);
+    assert.strictEqual(s1.getRawRowsEvaluated(), BigInt(rowsCount));
+    assert.strictEqual(s1.getReportingGapMicros().aggregatedCostMicros, BigInt(rowsCount) * 8_500_000n);
+  } finally {
+    s1.destroy();
+  }
+
+  // Warmup 100k session at 16 MB boundary, then repeat sessions and verify zero linear memory growth
+  const s2 = bridge.createSession();
+  try {
+    const splitAt = Math.min(chunkBoundary, csvBytes.length - 1);
+    assert.strictEqual(s2.ingestChunk(csvBytes.subarray(0, splitAt), false), 0);
+    assert.strictEqual(s2.ingestChunk(csvBytes.subarray(splitAt), true), 0);
+    assert.strictEqual(s2.getRawRowsEvaluated(), 100_000n);
+    assert.strictEqual(s2.getReportingGapMicros().aggregatedCostMicros, 5_335_509_900_000n);
+  } finally {
+    s2.destroy();
+  }
+
+  const pagesAfterWarmup = bridge.memoryBuffer.byteLength / 65536;
+  for (let repeat = 0; repeat < 3; repeat++) {
+    const sRepeat = bridge.createSession();
+    try {
+      const splitAt = Math.min(chunkBoundary, csvBytes.length - 1);
+      assert.strictEqual(sRepeat.ingestChunk(csvBytes.subarray(0, splitAt), false), 0);
+      assert.strictEqual(sRepeat.ingestChunk(csvBytes.subarray(splitAt), true), 0);
+      assert.strictEqual(sRepeat.getRawRowsEvaluated(), 100_000n);
+      assert.strictEqual(sRepeat.getReportingGapMicros().aggregatedCostMicros, 5_335_509_900_000n);
+    } finally {
+      sRepeat.destroy();
+    }
+  }
+  const pagesAfterRepeats = bridge.memoryBuffer.byteLength / 65536;
+  assert.strictEqual(
+    pagesAfterRepeats,
+    pagesAfterWarmup,
+    `WASM linear memory must not grow across repeated 100k sessions (warmup=${pagesAfterWarmup}, after=${pagesAfterRepeats})`
+  );
 });
 

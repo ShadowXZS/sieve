@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SieveWasmBridge, NegativeMatchMode } from "../../src/sieve.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const canonicalWasmPath = path.resolve(__dirname, "../../Public/sieve_core_bg.wasm");
@@ -570,5 +571,80 @@ test("Phase 11: Match-Type Dilution Index matches normalized token hashes under 
     assert.strictEqual(stove, undefined, "Query without exact benchmark must not be flagged");
   } finally {
     exports.engine_free(engine);
+  }
+});
+
+test("SieveWasmBridge & SieveStreamingSession: Stats, Linguistics & Broad/Phrase Safe-List Collision Guard", async () => {
+  let wasmBuffer: Buffer;
+  try {
+    wasmBuffer = await fs.readFile(canonicalWasmPath);
+  } catch {
+    wasmBuffer = await fs.readFile(pkgWasmPath);
+  }
+  const bridge = await SieveWasmBridge.init(new Uint8Array(wasmBuffer));
+
+  // Statistical methods
+  const wilson = bridge.calculateWilsonScore(100n, 10n, 1.95996);
+  assert.ok(Math.abs(wilson.lower - 0.0552) < 0.005);
+  assert.ok(Math.abs(wilson.upper - 0.1744) < 0.005);
+
+  const beta = bridge.calculateBetaPosterior(50n, 0n, 1.0, 1.0);
+  assert.strictEqual(beta.alpha, 1.0);
+  assert.strictEqual(beta.beta, 51.0);
+  assert.ok(bridge.betaCdf(1.0, 51.0, 0.05) > 0.9);
+
+  const dragMicros = bridge.calculateCpaDragMicros(500_000_000n, 5.0, 50_000_000n);
+  assert.strictEqual(dragMicros.realizedCpaMicros, 100_000_000n);
+  assert.strictEqual(dragMicros.marginalDragMicros, 250_000_000n);
+
+  const yieldVal = bridge.calculateReallocationYield(883_905_560_000n, 50_000_000n, 0.75);
+  assert.ok(Math.abs(yieldVal - 1533.12) < 0.01);
+
+  // Linguistics methods
+  assert.strictEqual(bridge.damerauLevenshtein("receipt", "reciept", 2), 1);
+  assert.strictEqual(bridge.phoneticCode("receipt"), "R213");
+  const clusters = bridge.clusterTokens(["receipt", "reciept", "receit", "running", "runing"]);
+  assert.strictEqual(clusters.length, 2);
+
+  // Safe-List collision checks on 100k dataset via SieveStreamingSession
+  const csvPath = path.resolve(__dirname, "../google_ads_search_terms_100k.csv");
+  const csvBytes = new Uint8Array(await fs.readFile(csvPath));
+  const session = bridge.createSession();
+
+  try {
+    const mid = Math.floor(csvBytes.length / 2);
+    assert.strictEqual(session.ingestChunk(csvBytes.subarray(0, mid), false), 0);
+    assert.strictEqual(session.ingestChunk(csvBytes.subarray(mid), true), 0);
+
+    // Broad token subset collision ("worth ultrawide" collides with "ultrawide monitor worth it")
+    const broadCollision = session.evaluateNegativeRule("worth ultrawide", NegativeMatchMode.Broad);
+    assert.strictEqual(broadCollision.has_collision, true);
+    assert.strictEqual(broadCollision.verdict, "EXACT_BRACKET_LOCK");
+    assert.strictEqual(broadCollision.forced_match, "[worth ultrawide]");
+    assert.strictEqual(broadCollision.exclusion_type, "exact");
+    assert.strictEqual(broadCollision.converting_queries_blocked, 0);
+
+    // Phrase non-contiguous ("worth ultrawide") does not block "ultrawide monitor worth it"
+    const phraseSafe = session.evaluateNegativeRule("worth ultrawide", NegativeMatchMode.Phrase);
+    assert.strictEqual(phraseSafe.has_collision, false);
+    assert.strictEqual(phraseSafe.verdict, "SAFE_EXCLUSION");
+    assert.strictEqual(phraseSafe.exclusion_type, "phrase");
+    assert.strictEqual(phraseSafe.converting_queries_blocked, 0);
+
+    // Phrase contiguous collision ("keyboard price" collides with "mechanical keyboard price")
+    const phraseCollision = session.evaluateNegativeRule("keyboard price", NegativeMatchMode.Phrase);
+    assert.strictEqual(phraseCollision.has_collision, true);
+    assert.strictEqual(phraseCollision.verdict, "EXACT_BRACKET_LOCK");
+    assert.strictEqual(phraseCollision.forced_match, "[keyboard price]");
+    assert.strictEqual(phraseCollision.converting_queries_blocked, 0);
+
+    // Exact match to converting query -> suppressed (SAFE_LIST_CONVERSION)
+    const exactConverting = session.evaluateNegativeRule("lumina standing desk converter", NegativeMatchMode.Broad);
+    assert.strictEqual(exactConverting.has_collision, true);
+    assert.strictEqual(exactConverting.suppressed, true);
+    assert.strictEqual(exactConverting.verdict, "SAFE_LIST_CONVERSION");
+    assert.strictEqual(exactConverting.converting_queries_blocked, 0);
+  } finally {
+    session.destroy();
   }
 });

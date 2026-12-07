@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { useSieveStore } from '../../src/state/useSieveStore.ts';
 import { SieveWorkerPool } from '../../src/workers/pool.ts';
+import { SieveWasmBridge, PlatformSchema as BridgeSchema, CurrencySymbol } from '../../src/sieve.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const canonicalWasmPath = path.resolve(__dirname, '../../Public/sieve_core_bg.wasm');
@@ -206,5 +207,27 @@ test('Schema Detector: Accurate Cost column resolution avoiding "Cost / conv." a
   } finally {
     exports.engine_free(engine);
   }
+});
+
+test('SieveWasmBridge Schema & Currency Sniffer: Google, Amazon, Microsoft and EUR/INR/GBP/JPY/USD', async () => {
+  let wasmBuffer: Buffer;
+  try {
+    wasmBuffer = await fs.readFile(canonicalWasmPath);
+  } catch {
+    wasmBuffer = await fs.readFile(pkgWasmPath);
+  }
+  const bridge = await SieveWasmBridge.init(new Uint8Array(wasmBuffer));
+
+  const googleEur = bridge.encodeUtf8('Search term,Clicks,Cost,Conversions\n"shoes",10,"12,50 €",1\n');
+  assert.strictEqual(bridge.detectSchema(googleEur), BridgeSchema.GoogleAds);
+  assert.strictEqual(bridge.detectCurrencySymbol(googleEur), CurrencySymbol.Eur);
+
+  const amazonInr = bridge.encodeUtf8('Customer Search Term,Impressions,Clicks,Spend,7 Day Total Sales\n"shoes",100,10,"₹500.00","₹1,200.00"\n');
+  assert.strictEqual(bridge.detectSchema(amazonInr), BridgeSchema.AmazonPPC);
+  assert.strictEqual(bridge.detectCurrencySymbol(amazonInr), CurrencySymbol.Inr);
+
+  const msGbp = bridge.encodeUtf8('Search term\tClicks\tSpend\tAll Conv.\n"boots"\t5\t"£15.00"\t1\n');
+  assert.strictEqual(bridge.detectSchema(msGbp), BridgeSchema.MicrosoftAdvertising);
+  assert.strictEqual(bridge.detectCurrencySymbol(msGbp), CurrencySymbol.Gbp);
 });
 

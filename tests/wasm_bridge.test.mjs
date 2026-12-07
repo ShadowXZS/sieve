@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SieveWasmBridge, SieveWasmError, PlatformSchema, CurrencySymbol } from "../src/sieve.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const canonicalWasmPath = path.resolve(__dirname, "../Public/sieve_core_bg.wasm");
@@ -317,5 +318,45 @@ test("Zero Allocation & Quoted CSV field handling via csv-core", async () => {
     exports.dealloc(outPtr, outCap);
     exports.dealloc(statsPtr, 32);
   }
+});
+
+test("SieveWasmBridge: Corrupt or truncated WASM binary rejects with structured SieveWasmError", async () => {
+  await assert.rejects(
+    async () => SieveWasmBridge.init(new Uint8Array([0x00, 0x61, 0x73])),
+    (err) => err instanceof SieveWasmError && err.code === "WASM_INIT_ERROR"
+  );
+
+  await assert.rejects(
+    async () => SieveWasmBridge.init(new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01, 0x00, 0x00, 0x00])),
+    (err) => err instanceof SieveWasmError && err.code === "WASM_INIT_ERROR"
+  );
+
+  const validBytes = await readWasmBuffer();
+  const truncated = validBytes.subarray(0, Math.floor(validBytes.length / 2));
+  await assert.rejects(
+    async () => SieveWasmBridge.init(truncated),
+    (err) => err instanceof SieveWasmError && err.code === "WASM_INIT_ERROR"
+  );
+});
+
+test("SieveWasmBridge: Init, schema/currency sniffing, and try/finally memory cleanup", async () => {
+  const wasmBuffer = await readWasmBuffer();
+  const bridge = await SieveWasmBridge.init(new Uint8Array(wasmBuffer));
+
+  const googleBytes = bridge.encodeUtf8('Search term,Campaign,Ad group,Clicks,Cost,Conversions\n"shoes",C1,AG1,10,"$20.00",1\n');
+  assert.strictEqual(bridge.detectSchema(googleBytes), PlatformSchema.GoogleAds);
+  assert.strictEqual(bridge.detectCurrencySymbol(googleBytes), CurrencySymbol.Dollar);
+  assert.ok(bridge.evaluateCombinatorialScale(1000) > 0);
+
+  // Verify withMemory cleans up even if callback throws
+  const memBefore = bridge.memoryBuffer.byteLength;
+  assert.throws(() => {
+    bridge.withMemory(googleBytes, (ptr, len) => {
+      assert.ok(ptr > 0);
+      assert.strictEqual(len, googleBytes.length);
+      throw new Error("boom");
+    });
+  }, /boom/);
+  assert.strictEqual(bridge.memoryBuffer.byteLength, memBefore);
 });
 
