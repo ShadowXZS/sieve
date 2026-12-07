@@ -2,10 +2,10 @@
  * Behavioral Unit Tests: Worker File Ingestion Pipeline & Progress Protocol
  *
  * Validates:
- * 1. Sequential chunk ingestion emitting incrementing progress events (10% -> 50% -> 100%).
+ * 1. Sequential chunk ingestion emitting incrementing progress events (<= 30% -> ~50% -> 100%).
  * 2. Main thread progress subscriber updating reactive state deterministically from 0 to 100.
- * 3. Worker malformed chunk / DuckDB initialization error -> transitions into Cooper's Error state.
- * 4. Preserved transferable buffers and fallback onerror/onmessageerror handlers.
+ * 3. Worker malformed chunk error -> transitions into Cooper's Error state with retry copy.
+ * 4. Preserved transferable buffers and fallback error handlers across real worker threads.
  * Line ceiling: <= 250 lines.
  */
 
@@ -15,10 +15,9 @@ import { useSieveStore } from '../../state/useSieveStore.ts';
 import {
   IngestionWorkerPool,
   type WorkerIngestMessage,
-  type IngestCommand,
 } from '../worker_pool.ts';
-import { handleWorkerIngestMessage } from '../ingestion.worker.ts';
-import { useFileIngestion } from '../../hooks/useFileIngestion.ts';
+import { SieveWorkerCore } from '../sieve.worker.ts';
+import type { IngestCsvChunkCommand } from '../protocol.ts';
 
 describe('Worker File Ingestion & Progress Streaming Protocol', () => {
   beforeEach(() => {
@@ -26,40 +25,48 @@ describe('Worker File Ingestion & Progress Streaming Protocol', () => {
   });
 
   test('Step 1.1: Sequential chunk ingestion emits incrementing progress events (10 -> 50 -> 100)', async () => {
-    const emittedMessages: WorkerIngestMessage[] = [];
-    const mockPostMessage = (msg: WorkerIngestMessage) => {
-      emittedMessages.push(msg);
-    };
+    const core = new SieveWorkerCore(0);
+    const emittedPercents: number[] = [];
 
     const encoder = new TextEncoder();
-    const csvContent = 'Query,Clicks,Cost\nshoes,10,5.0\nboots,20,10.0\nsandals,5,2.5\n';
+    const csvContent = 'Search term,Clicks,Cost,Conversions\n"shoes",10,"5.00",0\n"boots",20,"10.00",0\n"sandals",5,"2.50",0\n';
     const buffer = encoder.encode(csvContent).buffer.slice(0);
 
-    const command: IngestCommand = {
-      type: 'INGEST_CHUNK',
+    const command: IngestCsvChunkCommand = {
+      type: 'INGEST_CSV_CHUNK',
+      requestId: 'req-progress-1',
+      sessionId: 'sess-progress-1',
       chunkBuffer: buffer,
       isFinal: true,
-      totalBytes: buffer.byteLength,
-      bytesProcessed: 0,
+      chunkIndex: 0,
+      totalChunks: 1,
       targetCPA: 50,
     };
 
-    await handleWorkerIngestMessage(command, mockPostMessage);
+    const { response } = await core.handleCommand(command, (progress) => {
+      if (progress.type === 'INGEST_CHUNK_PROGRESS') {
+        const pct = Math.round((progress.bytesConsumed / Math.max(1, buffer.byteLength)) * 100);
+        emittedPercents.push(pct);
+      } else if (progress.type === 'INGEST_PROGRESS') {
+        emittedPercents.push(progress.percent);
+      }
+    });
 
-    const progressEvents = emittedMessages.filter((m): m is Extract<WorkerIngestMessage, { type: 'PROGRESS' }> => m.type === 'PROGRESS');
-    assert.ok(progressEvents.length >= 3, 'Must emit at least 3 sequential progress events');
-    assert.strictEqual(progressEvents[0].stage, 'Transferable Memory Ingestion');
-    assert.ok(progressEvents[0].percent >= 0 && progressEvents[0].percent <= 30, 'Initial progress must be low');
-    assert.ok(progressEvents[progressEvents.length - 1].percent === 100, 'Final progress event must reach 100%');
+    assert.ok(emittedPercents.length >= 3, 'Must emit at least 3 sequential progress events');
+    assert.ok(emittedPercents[0] >= 0 && emittedPercents[0] <= 30, 'Initial progress must be low');
+    assert.strictEqual(emittedPercents[emittedPercents.length - 1], 100, 'Final progress event must reach 100%');
 
-    // Ensure monotonically non-decreasing percent
-    for (let i = 1; i < progressEvents.length; i++) {
-      assert.ok(progressEvents[i].percent >= progressEvents[i - 1].percent, 'Progress must be monotonically increasing');
+    for (let i = 1; i < emittedPercents.length; i++) {
+      assert.ok(emittedPercents[i] >= emittedPercents[i - 1], 'Progress must be monotonically increasing');
     }
 
-    const successEvent = emittedMessages.find((m): m is Extract<WorkerIngestMessage, { type: 'SUCCESS' }> => m.type === 'SUCCESS');
-    assert.ok(successEvent, 'Worker must emit a SUCCESS message upon completion');
-    assert.ok(Array.isArray(successEvent.recordBatches), 'SUCCESS message must provide recordBatches');
+    assert.strictEqual(response.type, 'INGEST_CHUNK_COMPLETE');
+    if (response.type === 'INGEST_CHUNK_COMPLETE') {
+      assert.ok(response.arrowIpcBuffer instanceof ArrayBuffer, 'Complete message must provide arrowIpcBuffer');
+      assert.ok(response.arrowIpcBuffer.byteLength > 0);
+      assert.strictEqual(response.rawRowsEvaluated, 3);
+    }
+    core.cleanup();
   });
 
   test('Step 1.2: Main thread progress subscriber updates reactive store deterministically from 0 to 100', async () => {
@@ -70,71 +77,63 @@ describe('Worker File Ingestion & Progress Streaming Protocol', () => {
     const pool = new IngestionWorkerPool({ concurrency: 2 });
     try {
       const recordedPercentages: number[] = [];
-      const onProgress = (msg: WorkerIngestMessage) => {
-        if (msg.type === 'PROGRESS') {
-          useSieveStore.getState().setIngesting(true, msg.percent);
-          recordedPercentages.push(msg.percent);
-        }
-      };
+      const csv = 'Search term,Clicks,Cost,Conversions\n"shoes",10,"5.00",0\n"boots",20,"10.00",0\n';
+      const buffer = new TextEncoder().encode(csv).buffer.slice(0);
 
-      const testEvents: WorkerIngestMessage[] = [
-        { type: 'PROGRESS', stage: 'Transferable Memory Ingestion', percent: 10 },
-        { type: 'PROGRESS', stage: 'Transferable Memory Ingestion', percent: 50 },
-        { type: 'PROGRESS', stage: 'Transferable Memory Ingestion', percent: 100 },
-      ];
+      const res = await pool.executeChunk('task-progress-1', buffer, true, {
+        totalBytes: buffer.byteLength,
+        bytesProcessed: 0,
+        targetCPA: 50,
+        onProgress: (msg: WorkerIngestMessage) => {
+          if (msg.type === 'PROGRESS') {
+            useSieveStore.getState().setIngesting(true, msg.percent);
+            recordedPercentages.push(msg.percent);
+          }
+        },
+      });
 
-      for (const ev of testEvents) {
-        onProgress(ev);
-      }
-
-      assert.deepStrictEqual(recordedPercentages, [10, 50, 100], 'Recorded percentages must reflect progress stream');
+      assert.ok(recordedPercentages.length >= 2, 'Recorded percentages must reflect progress stream');
+      assert.strictEqual(recordedPercentages[recordedPercentages.length - 1], 100);
       assert.strictEqual(useSieveStore.getState().ingestionProgress, 100, 'Store must reflect final 100% progress');
+      assert.ok(res.recordBatches.length > 0);
     } finally {
       await pool.terminate();
     }
   });
 
   test('Step 1.3: Worker throwing malformed chunk error transitions UI directly to Cooper\'s Error state', async () => {
-    const emittedMessages: WorkerIngestMessage[] = [];
-    const mockPostMessage = (msg: WorkerIngestMessage) => {
-      emittedMessages.push(msg);
-    };
+    const pool = new IngestionWorkerPool({ concurrency: 2 });
+    try {
+      const emptyBuffer = new ArrayBuffer(0);
+      let caughtMsg = '';
+      try {
+        await pool.executeChunk('task-err-1', emptyBuffer, true, {
+          totalBytes: 0,
+          bytesProcessed: 0,
+          onError: (err) => { caughtMsg = err.message; },
+        });
+      } catch (err: unknown) {
+        caughtMsg = err instanceof Error ? err.message : String(err);
+      }
 
-    // Send corrupted / empty buffer
-    const emptyBuffer = new ArrayBuffer(0);
-    const command: IngestCommand = {
-      type: 'INGEST_CHUNK',
-      chunkBuffer: emptyBuffer,
-      isFinal: true,
-      totalBytes: 0,
-      bytesProcessed: 0,
-    };
+      assert.ok(caughtMsg.includes('Worker initialization failed') || caughtMsg.includes('PARSE_ERROR'), 'Must include actionable error text');
+      assert.ok(caughtMsg.includes('Click to retry'), 'Must include Cooper\'s actionable recovery copy');
 
-    await handleWorkerIngestMessage(command, mockPostMessage);
-
-    const errorEvent = emittedMessages.find((m): m is Extract<WorkerIngestMessage, { type: 'ERROR' }> => m.type === 'ERROR');
-    assert.ok(errorEvent, 'Corrupted chunk must post typed ERROR message');
-    assert.ok(errorEvent.message.includes('Worker initialization failed') || errorEvent.message.includes('PARSE_ERROR'), 'Must include actionable error text');
-    assert.ok(errorEvent.message.includes('Click to retry'), 'Must include Cooper\'s actionable recovery copy');
-
-    // Simulate main thread handling this error event
-    if (errorEvent) {
-      useSieveStore.getState().setErrorMessage(errorEvent.message);
+      useSieveStore.getState().setErrorMessage(caughtMsg);
+      const state = useSieveStore.getState();
+      assert.strictEqual(state.isIngesting, false, 'UI must not hang in infinite 0% ingestion state');
+      assert.ok(state.errorMessage !== null && state.errorMessage.includes('Click to retry'), 'Store error must reflect actionable recovery state');
+    } finally {
+      await pool.terminate();
     }
-
-    const state = useSieveStore.getState();
-    assert.strictEqual(state.isIngesting, false, 'UI must not hang in infinite 0% ingestion state');
-    assert.ok(state.errorMessage !== null && state.errorMessage.includes('Click to retry'), 'Store error must reflect actionable recovery state');
   });
 
   test('Step 1.4: Preserved transferable buffers and fallback error handlers catch silent crashes', async () => {
-    const pool = new IngestionWorkerPool({ concurrency: 1 });
+    const pool = new IngestionWorkerPool({ concurrency: 2 });
     try {
       const buffer = new ArrayBuffer(128);
-      const originalLength = buffer.byteLength;
-      assert.strictEqual(originalLength, 128);
+      assert.strictEqual(buffer.byteLength, 128);
 
-      // Verify dispatching with transferable list detaches the buffer
       let errorCaught: string | null = null;
       try {
         await pool.executeChunk('task_test', buffer, true, {
@@ -145,6 +144,7 @@ describe('Worker File Ingestion & Progress Streaming Protocol', () => {
       }
 
       assert.strictEqual(buffer.byteLength, 0, 'Transferred ArrayBuffer must be detached');
+      assert.ok(errorCaught !== null, 'Malformed buffer must invoke error boundary');
     } finally {
       await pool.terminate();
     }

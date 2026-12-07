@@ -8,7 +8,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SieveWorkerPool } from './pool.ts';
+import type { WorkerCommand } from './protocol.ts';
 
 const sampleCsv = [
   'Search term,Match type,Campaign,Ad group,Impressions,Clicks,Cost,Conversions,Conv. value',
@@ -127,4 +131,93 @@ test('Deterministic Thread Capping: Clamps thread concurrency between 2 and 16',
   const maxPool = new SieveWorkerPool({ concurrency: 32 });
   assert.strictEqual(maxPool.concurrency, 16, 'Pool concurrency must clamp to maximum of 16');
   await maxPool.terminateAll();
+});
+
+test('Phase 2.1 Pinned Session Streaming: 100,000 rows lossless across 4MB chunks via SieveWasmBridge', async () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const csvPath = path.resolve(__dirname, '../../tests/google_ads_search_terms_100k.csv');
+  const csvBytes = new Uint8Array(await fs.readFile(csvPath));
+
+  const pool = new SieveWorkerPool({ concurrency: 2 });
+  try {
+    const sessionId = 'session_100k_pinned';
+    const chunkSize = 4 * 1024 * 1024;
+    const totalChunks = Math.ceil(csvBytes.length / chunkSize);
+    let lastRes: Record<string, unknown> = {};
+
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * chunkSize;
+      const end = Math.min(start + chunkSize, csvBytes.length);
+      const chunkBuf = csvBytes.slice(start, end).buffer;
+      const isFinal = i === totalChunks - 1;
+      const cmd: WorkerCommand = {
+        type: 'INGEST_CSV_CHUNK',
+        requestId: `100k_chunk_${i}`,
+        sessionId,
+        chunkBuffer: chunkBuf,
+        isFinal,
+        chunkIndex: i,
+        totalChunks,
+      };
+      lastRes = await pool.execute(cmd);
+      assert.strictEqual(chunkBuf.byteLength, 0, 'Chunk ArrayBuffer must be detached post-transfer');
+    }
+
+    assert.strictEqual(lastRes.type, 'INGEST_CHUNK_COMPLETE');
+    assert.strictEqual(lastRes.rawRowsEvaluated, 100_000, 'Must ingest exact 100,000 rows losslessly');
+    assert.ok(lastRes.arrowIpcBuffer instanceof ArrayBuffer && lastRes.arrowIpcBuffer.byteLength > 0);
+  } finally {
+    await pool.terminateAll();
+  }
+});
+
+test('Phase 2.1 Exhaustive WorkerCommand Contract: Math, Schema, Guard, N-Gram, and Reset commands', async () => {
+  const pool = new SieveWorkerPool({ concurrency: 2 });
+  try {
+    const sid = 'sess_contract_1';
+    const headerBuf = new TextEncoder().encode('Search term,Clicks,Cost,Conversions\n"shoes",10,"20.00",1\n').buffer;
+    const schemaRes = await pool.execute<{ type: string; schema: number }>({
+      type: 'DETECT_PLATFORM_SCHEMA', requestId: 'cmd_schema', sessionId: sid, headerBuffer: headerBuf,
+    });
+    assert.strictEqual(schemaRes.type, 'DETECT_PLATFORM_SCHEMA_RESULT');
+    assert.strictEqual(schemaRes.schema, 1);
+
+    const wilson = await pool.execute<{ type: string; bounds: { lower: number; upper: number } }>({
+      type: 'CALCULATE_WILSON_SCORE', requestId: 'cmd_wilson', sessionId: sid, trials: 100, successes: 0, z: 1.96,
+    });
+    assert.strictEqual(wilson.type, 'CALCULATE_WILSON_SCORE_RESULT');
+    assert.ok(wilson.bounds.upper > 0 && wilson.bounds.upper < 0.1);
+
+    const beta = await pool.execute<{ type: string; posterior: { mean: number }; probabilityBelowThreshold: number }>({
+      type: 'CALCULATE_BETA_CONFIDENCE', requestId: 'cmd_beta', sessionId: sid,
+      trials: 50, successes: 0, priorAlpha: 1, priorBeta: 10, thresholdRate: 0.05,
+    });
+    assert.strictEqual(beta.type, 'CALCULATE_BETA_CONFIDENCE_RESULT');
+    assert.ok(beta.probabilityBelowThreshold > 0.5);
+
+    const cpa = await pool.execute<{ type: string; cpaMetrics: { realizedCPA: number } }>({
+      type: 'CALCULATE_CPA_DRAG', requestId: 'cmd_cpa', sessionId: sid, cost: 200, conversions: 2, targetCPA: 50,
+    });
+    assert.strictEqual(cpa.type, 'CALCULATE_CPA_DRAG_RESULT');
+    assert.strictEqual(cpa.cpaMetrics.realizedCPA, 100);
+
+    await pool.execute({
+      type: 'GUARD_ADD_SAFE_TERMS', requestId: 'cmd_safe', sessionId: sid,
+      safeTerms: [{ term: 'running shoes', conversions: 10 }],
+    });
+    const guardRes = await pool.execute<{ type: string; evaluations: Array<{ has_collision: boolean }> }>({
+      type: 'GUARD_EVALUATE_CANDIDATES', requestId: 'cmd_eval', sessionId: sid,
+      candidates: ['shoes', 'sandals'], matchMode: 'BROAD_TOKEN_SUBSET',
+    });
+    assert.strictEqual(guardRes.type, 'GUARD_EVALUATE_CANDIDATES_RESULT');
+    assert.strictEqual(guardRes.evaluations[0].has_collision, true);
+    assert.strictEqual(guardRes.evaluations[1].has_collision, false);
+
+    const resetRes = await pool.execute<{ type: string }>({
+      type: 'RESET_ENGINE', requestId: 'cmd_reset', sessionId: sid,
+    });
+    assert.strictEqual(resetRes.type, 'RESET_ENGINE_SUCCESS');
+  } finally {
+    await pool.terminateAll();
+  }
 });
