@@ -20,14 +20,18 @@ import {
   executeDuckDBSQL,
   registerArrowTable,
   resetDuckDB,
+  closeDuckDB,
 } from '../../src/analytics/duckdb.ts';
 
 import {
   convertWasmMemoryToArrowBatch,
+  convertWasmMemoryToArrowTable,
   serializeToArrowIPC,
   type SieveColumnarHeader,
 } from '../../src/analytics/arrow_bridge.ts';
 
+import { DuckDbAdapter, DuckDbExecutionError } from '../../src/analytics/duckdb_adapter.ts';
+import { config } from '../../src/config/env.ts';
 import { PowerQueryDrawer } from '../../src/components/analytics/PowerQueryDrawer.tsx';
 import { SieveWorkerPool } from '../../src/workers/pool.ts';
 
@@ -123,6 +127,7 @@ test('2. Arrow IPC bridge converts parsed WASM memory into valid Arrow RecordBat
   const costPos = align8(clicksPos + rowCount * 8);
   const convPos = align8(costPos + rowCount * 8);
   const collPos = align8(convPos + rowCount * 8);
+  const totalSize = align8(collPos + rowCount);
 
   u32[0] = 0x53494556; // magic 'SIEV'
   u32[1] = 1; // version
@@ -143,6 +148,7 @@ test('2. Arrow IPC bridge converts parsed WASM memory into valid Arrow RecordBat
   u32[16] = costPos;
   u32[17] = convPos;
   u32[18] = collPos;
+  u32[19] = totalSize;
 
   // Offsets
   const qOff = new Int32Array(buffer, qOffPos, rowCount + 1);
@@ -163,13 +169,13 @@ test('2. Arrow IPC bridge converts parsed WASM memory into valid Arrow RecordBat
   aOff[2] = aBytes.length;
   new Uint8Array(buffer, aDataPos, aDataLen).set(aBytes);
 
-  const clkView = new Float64Array(buffer, clicksPos, rowCount);
-  clkView[0] = clicks[0];
-  clkView[1] = clicks[1];
+  const clkView = new BigUint64Array(buffer, clicksPos, rowCount);
+  clkView[0] = BigInt(clicks[0]);
+  clkView[1] = BigInt(clicks[1]);
 
-  const cstView = new Float64Array(buffer, costPos, rowCount);
-  cstView[0] = costs[0];
-  cstView[1] = costs[1];
+  const cstView = new BigInt64Array(buffer, costPos, rowCount);
+  cstView[0] = BigInt(Math.round(costs[0] * 1_000_000));
+  cstView[1] = BigInt(Math.round(costs[1] * 1_000_000));
 
   const cnvView = new Float64Array(buffer, convPos, rowCount);
   cnvView[0] = conversions[0];
@@ -196,10 +202,10 @@ test('2. Arrow IPC bridge converts parsed WASM memory into valid Arrow RecordBat
   assert.equal(schema.fields[2].type.toString(), 'Utf8');
 
   assert.equal(schema.fields[3].name, 'clicks');
-  assert.equal(schema.fields[3].type.toString(), 'Float64');
+  assert.equal(schema.fields[3].type.toString(), 'Uint64');
 
-  assert.equal(schema.fields[4].name, 'cost');
-  assert.equal(schema.fields[4].type.toString(), 'Float64');
+  assert.equal(schema.fields[4].name, 'spend_micros');
+  assert.equal(schema.fields[4].type.toString(), 'Int64');
 
   assert.equal(schema.fields[5].name, 'conversions');
   assert.equal(schema.fields[5].type.toString(), 'Float64');
@@ -369,4 +375,30 @@ test('6. Unlink and Drop In-Memory Virtual Tables on New Report Ingestion', asyn
   } finally {
     await pool.terminate();
   }
+});
+
+test('7. Hardening: 0x53494556 magic validation, DuckDB timeout enforcement, and DDL error surfacing', async () => {
+  assert.ok(config.duckdbTimeoutMs > 0);
+  assert.throws(() => convertWasmMemoryToArrowTable(new ArrayBuffer(16)), /Truncated|header/i);
+
+  const badMagic = new ArrayBuffer(80);
+  new DataView(badMagic).setUint32(0, 0x12345678, true);
+  assert.throws(() => convertWasmMemoryToArrowTable(badMagic), /0x53494556|magic/i);
+
+  const adapter = new DuckDbAdapter();
+  await assert.rejects(
+    async () => {
+      await adapter.registerVirtualTable({ tableName: 'invalid-name', ddl: 'SELECT 1;', columns: [] });
+    },
+    (err: unknown) => err instanceof DuckDbExecutionError && err.code === 'INVALID_TABLE_IDENTIFIER'
+  );
+
+  await assert.rejects(
+    async () => {
+      await executeDuckDBSQL('SELECT count(*) FROM range(50000000);', 1);
+    },
+    (err: unknown) => err instanceof DuckDbExecutionError && err.code === 'QUERY_TIMEOUT'
+  );
+
+  await closeDuckDB();
 });
