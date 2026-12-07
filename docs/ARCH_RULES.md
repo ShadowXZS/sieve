@@ -4,73 +4,82 @@
 
 SIEVE is engineered under the strict principles of **Clean Architecture** (Robert C. Martin), **Domain-Driven Design** (Eric Evans), and **Designing Data-Intensive Applications** (Martin Kleppmann):
 - **Strict Inward Dependency Rule**: Source code dependencies point inward exclusively toward high-level domain policies.
-- **Zero-Dependency Domain Core**: The domain core (`src/domain/*`) has zero external framework or runtime dependencies.
-- **Air-Gapped & Local-First Execution**: 100% of analytical computation, cryptographic attestation, and reporting runs client-side in-browser. Zero telemetry or data exfiltration.
-- **Strict Type Purity**: Zero use of `any`, untyped maps, or loose type escapes. Discriminated unions and nominal branded types guarantee type soundness.
+- **Zero-Dependency Domain Core**: The domain core (`src/domain/*`) has zero external framework, UI, or I/O runtime dependencies.
+- **Air-Gapped & Local-First Execution**: 100% of analytical computation, cryptographic attestation, and reporting runs client-side in-browser (`0 B` network egress). Zero telemetry, external font/WASM CDNs, or data exfiltration.
+- **Strict Type Purity**: Zero `any`, `Object`, untyped `Record<string, any>`, or un-narrowed type escapes. Discriminated unions and nominal branded types guarantee compile-time soundness.
+- **LOC Ceilings**: Max **250 LOC** per domain/contract/protocol module; max **150 LOC** per UI component.
 
 ---
 
-## 2. Layer Topology & Architectural Hierarchy
+## 2. Layer Topology & Rust-WASM-in-Worker Boundary
 
 ```
-[Presentation Shell]
-  │ (React Components: kpi, analytics, grid, dropzone, layout; Styles)
+[Presentation Shell] (src/components/, src/styles/)
+  │ React 19 pure views + props/events; ZERO math/financial formulas
   ▼
-[Application Layer]
-  │ (Workers: protocol, pool; State: useSieveStore; Reports: PDF synthesis)
+[Application Layer] (src/workers/, src/state/, src/reports/)
+  │ Worker Pool orchestration, sessionId-pinned IPC, Zustand reactive state
   ▼
-[Adapters & Computation Engines]
-  │ (Analytics: DuckDB-Wasm, Arrow bridge; Storage: Dexie; Crypto: PII scrubber, hash; Utils)
+[Adapters & Computation Engines] (src/analytics/, src/storage/, src/crypto/, src/adapters/)
+  │ DuckDB-Wasm, Apache Arrow IPC, Rust-WASM linear memory, Dexie IndexedDB
   ▼
 [Domain Core (Enterprise Business Rules)]
-  ├── Engines (Pure Policy): src/domain/engines/* (NgramTokenizerEngine, MatchDilutionEngine, ConversionShieldEngine, EconometricEngine)
-  ├── Ports (Contracts): src/domain/ports/* (INgramTokenizerPort, IMatchDilutionPort, etc.)
-  └── Types (Entities/Value Objects): src/domain/types/* (CurrencyMicros, SearchTermRecord, etc.)
+  ├── Engines (Pure Policy): src/domain/engines/*
+  ├── Ports (Contracts): src/domain/ports/* (ITokenizerPort / INgramTokenizerPort, IMatchDilutionPort, IConversionShieldPort, IEconometricEnginePort, IAnalyticalDatabasePort)
+  └── Types (Entities/Value Objects): src/domain/types/*
 ```
 
-### Exact Layer Boundaries & Import Constraints
+### Rust-WASM-in-Worker & Canonical Artifact Contract
+- **`Public/sieve_core_bg.wasm`** is the single canonical compiled Rust WebAssembly artifact produced by `pnpm run build:wasm` (copied from `crates/sieve_core/pkg/sieve_core_bg.wasm`). Runtime loaders resolve it deterministically offline.
+- Heavy CSV chunk parsing, linear-memory streaming (`SieveEngine`), and Arrow IPC serialization execute exclusively inside Web Workers (`src/workers/*`)—never unshielded on the main UI thread.
+- Cross-thread tabular payloads (`ArrayBuffer` / `Uint8Array` / Arrow IPC streams) MUST transfer via `postMessage(msg, transferList)` zero-copy ownership transfer.
+- Multi-chunk streaming commands and responses pin to an explicit `sessionId` so stale or interleaved sessions cannot corrupt state.
 
-1. **Presentation Shell (`src/components/`, `src/styles/`)**:
-   - May import from Application Layer, Adapters, and Domain Types.
-   - Must NEVER be imported by Application, Adapters, or Domain modules.
-2. **Application Layer (`src/workers/`, `src/state/`, `src/reports/`)**:
-   - Manages Web Worker orchestration, IPC serialization, and global reactive state.
-   - May import from Adapters and Domain Core (`types`, `ports`).
-   - Must NEVER import Presentation components or UI templates.
-3. **Adapters & Engines (`src/analytics/`, `src/storage/`, `src/crypto/`, `src/utils/`)**:
-   - Implement inbound/outbound ports (`src/domain/ports/*`).
-   - Bridge DuckDB-Wasm, Apache Arrow IPC, WebAssembly linear memory, and Dexie IndexedDB.
-   - May import Domain Core (`types`, `ports`). Must NEVER import Presentation or Application state.
-4. **Domain Core (`src/domain/types/`, `src/domain/ports/`, `src/domain/engines/`)**:
-   - Inbound and outbound contracts: `INgramTokenizerPort`, `IMatchDilutionPort`, `IConversionShieldPort`, `IEconometricEnginePort`, `IAnalyticalDatabasePort`.
-   - Pure domain engines: `NgramTokenizerEngine`, `MatchDilutionEngine`, `ConversionShieldEngine`, `EconometricEngine`, `stopwords`.
-   - **Dependency Invariant**: `src/domain/types/*` has zero external dependencies; `src/domain/ports/*` depends ONLY on `src/domain/types/*`; `src/domain/engines/*` depends ONLY on `src/domain/ports/*`, `src/domain/types/*`, and sibling domain modules.
-   - FORBIDDEN in Domain: React (`react`, `react-dom`), state/I/O packages (`zustand`, `dexie`, `@duckdb/*`, `apache-arrow`), DOM/browser globals (`window`, `document`, `indexedDB`, `localStorage`, `sessionStorage`), and outer application layers (`src/components/**`, `src/workers/**`, `src/analytics/**`, `src/storage/**`, `src/state/**`).
-   - Enforced statically via `eslint.config.js` boundary rules and `max-lines` (250 LOC ceiling).
-
-### Canonical WASM Artifact Contract
-- **`Public/sieve_core_bg.wasm`** is the single canonical compiled Rust WebAssembly artifact produced by `pnpm run build:wasm` (copied from `crates/sieve_core/pkg/sieve_core_bg.wasm`).
-- Runtime loaders and WASM verification suites (`tests/wasm_bridge.test.mjs`, `tests/wasm/*.test.ts`) resolve `Public/sieve_core_bg.wasm` deterministically offline, falling back to `crates/sieve_core/pkg/sieve_core_bg.wasm` only if freshly built prior to copy.
+### Exact Import Constraints
+- `src/domain/types/*`: Zero external dependencies; types, interfaces, branded primitives, and discriminated unions only.
+- `src/domain/ports/*`: Depends ONLY on `src/domain/types/*`.
+- `src/domain/engines/*`: Depends ONLY on `src/domain/ports/*`, `src/domain/types/*`, and sibling domain modules.
+- **FORBIDDEN in Domain**: `react`, `react-dom`, `zustand`, `dexie`, `@duckdb/*`, `apache-arrow`, DOM globals (`window`, `document`, `indexedDB`, `localStorage`, `sessionStorage`), and outer layers (`src/components/**`, `src/workers/**`, `src/analytics/**`, `src/storage/**`, `src/state/**`). Enforced statically via `eslint.config.js`.
 
 ---
 
-## 3. Permanent Architectural Invariants (Strictly Forbidden)
+## 3. Permanent Architectural & Forensic Audit Invariants
 
-### Rule A: Floating-Point Currency Forbidden
-- All monetary amounts (spend, CPC, CPA, revenue, waste) must use integer micro-units (`CurrencyMicros` branded `bigint`).
-- 1,000,000 micros = $1.00. Eliminates IEEE-754 precision drift across financial calculations.
+### Rule A: Integer `CurrencyMicros` Precision (`i64`/`u64` in Rust, `bigint` in TS)
+- All monetary values (spend, CPC, CPA, revenue, waste, reallocation yield) MUST use integer micro-units: **1,000,000 micros = 1.00 currency unit**.
+- TypeScript represents currency exclusively as branded `CurrencyMicros` (`bigint`); Rust `sieve_core` uses `i64`/`u64` integer micros for exact currency arithmetic to eliminate IEEE-754 drift.
+- Floating-point numbers must never be passed directly to `BigInt(...)` without `Math.round(...)` scaling.
 
-### Rule B: Unmasked Stopwords in Broad Negatives Forbidden
-- Syntactic stopwords (e.g., "the", "and", "in", "for") must be masked before generating broad negative keyword rules.
-- Deploying unmasked stopwords as broad negatives destroys entire campaign traffic pools.
+### Rule B: Ingestion & Engine Lifecycle Determinism (7-State Sealed Union)
+- Competing boolean flags (`isLoading`, `isIngesting`, `isSuccess`, `isError`) are BANNED for pipeline control flow.
+- Ingestion & Engine execution MUST be modeled as the single discriminated union `IngestionLifecycleState`:
+  `IDLE | VALIDATING | STREAMING_CHUNKS | AGGREGATING_WASM | REGISTERING_DUCKDB | SUCCESS | FAILURE`.
 
-### Rule C: UI-Layer Financial Calculations Forbidden
-- Presentation components must never compute financial KPIs, CVR, CPA drag, elasticity zones, or dilution yields.
-- All calculations must occur within domain engines/ports or background worker threads.
+### Rule C: Broad/Phrase Collision Shield (DEFECT-01)
+- `CollisionMatchMode = 'EXACT' | 'PHRASE_SUBSTRING' | 'BROAD_TOKEN_SUBSET'`.
+- `IConversionShieldPort` MUST evaluate every candidate negative rule (at `BROAD`, `PHRASE`, or `EXACT`) against all converting `SafeListTerm` (`conversions > 0`) using Google Ads negative matching semantics:
+  - `EXACT` (`[term]`): blocks a converting query iff normalized query equals normalized rule term.
+  - `PHRASE_SUBSTRING` (`"term"`): blocks a converting query iff the ordered contiguous token sequence of the rule appears within the normalized query.
+  - `BROAD_TOKEN_SUBSET` (`term`): blocks a converting query iff every non-empty token of the rule appears in the normalized query (in any order).
+- Any colliding `BROAD` or `PHRASE` rule MUST escalate/lock to `EXACT` (`[term]`, `verdict: 'EXACT_BRACKET_LOCK'`)—or be suppressed (`SAFE_LIST_CONVERSION`) if it is itself a converting query—guaranteeing **`convertingQueriesBlockedCount === 0`**.
 
-### Rule D: Cross-Boundary Coupling & Thread Serialization Invariants
-- Zero `any` and zero untyped maps (`Record<string, any>`). All interfaces must be strictly typed.
-- Multi-threaded worker communication transferring tabular datasets must enforce zero-copy `ArrayBuffer` / `Uint8Array` transferable semantics (Arrow IPC streams). Raw JavaScript object arrays must never cross worker thread boundaries.
+### Rule D: True Cobb-Douglas Diminishing Returns & Live Baselines (DEFECT-02 & DEFECT-03)
+- `ConvexReallocationYield` MUST compute incremental conversions using true Cobb-Douglas diminishing returns:
+  $$\Delta\text{Conversions} = \left(\frac{\text{recoveredWaste}}{\text{marginalCpa}}\right)^{\gamma}, \quad \gamma \in [0.70, 0.85]$$
+  Example verification: $(883905.56 / 50.00)^{0.75} = 1533.12$ (linear scaling $\text{waste} / \text{cpa} \times \gamma$ is FORBIDDEN).
+- `BaselineAccountMetrics` (`totalSpendMicros`, `totalConversions`, `totalRevenueMicros`, `baselineCpaMicros`, `baselineRoas`) MUST be derived exclusively from live ingested data (`source: 'LIVE_INGESTED_DATA'`).
+- Hardcoded baseline fallbacks (`$100.00` CPA, `1.5x` ROAS, `44,195` or `100,000` conversions) are STRICTLY FORBIDDEN.
+
+### Rule E: Lossless Ingestion & Normalized Query Aggregation (DEFECT-04 & DEFECT-05)
+- `SearchTermMetricsSummary` MUST explicitly distinguish:
+  - `rawRowsEvaluated`: exact count of ingested CSV data rows (e.g., `100,000` for `google_ads_search_terms_100k.csv`—never truncated or sampled).
+  - `aggregatedUniqueQueries`: `readonly AggregatedSearchQueryMetric[]` grouped by `normalizedQuery`, summing `clicks`, `impressions`, `spendMicros`, `conversions`, `revenueMicros`, and `occurrenceCount` so top-waste ranking reflects full cross-row query spend rather than a single CSV row.
+
+### Rule F: Mandatory Syntactic Stopword Masking (DEFECT-06)
+- `ITokenizerPort` (`INgramTokenizerPort`) and `FragmentedLongTail` contracts MUST enforce syntactic stopword filtering (`isSyntacticStopword`, e.g., `"the"`, `"and"`, `"in"`, `"for"`, `"with"`, `"to"`) across both main n-gram aggregations and sub-click (`<= 2` clicks) root token aggregations.
+
+### Rule G: UI-Layer Financial Calculations Forbidden
+- Presentation components (`src/components/**`) must never compute financial KPIs, CVR, CPA drag, elasticity zones, or dilution yields.
 
 ---
 
@@ -78,18 +87,19 @@ SIEVE is engineered under the strict principles of **Clean Architecture** (Rober
 
 | Port Interface | File Location | Core Contract & Responsibilities |
 |---|---|---|
-| `INgramTokenizerPort` | `src/domain/ports/tokenizer_port.ts` | Decomposes search terms into n-grams, classifies semantic intent, applies stopword masks, and computes Wilson score confidence bounds. |
-| `IMatchDilutionPort` | `src/domain/ports/dilution_port.ts` | Compares query match types (Exact vs. Broad/Phrase), detects hijacked clicks, calculates CPC inflation ratios, and estimates lost budget. |
-| `IConversionShieldPort` | `src/domain/ports/shield_port.ts` | Registers safe-list converting terms, evaluates collision risks, enforces Exact Bracket-Lock fallbacks, and emits qualified negative candidates. |
-| `IEconometricEnginePort` | `src/domain/ports/econometric_port.ts` | Computes break-even bid ceilings (CVR x Target CPA), maps elasticity spectrums, and calculates convex reallocation yields damped by gamma (0.70 - 0.85). |
-| `IAnalyticalDatabasePort` | `src/domain/ports/database_port.ts` | Abstract contract for in-browser SQL querying, virtual table registration (`search_terms`, `token_matrix`, `safe_list`), and parameterized diagnostic presets. |
+| `ITokenizerPort` / `INgramTokenizerPort` | `src/domain/ports/tokenizer_port.ts` | Decomposes queries into n-grams, classifies semantic intent, enforces `isSyntacticStopword` masking across main n-grams & `FragmentedLongTail` (`<= 2` clicks), and computes Wilson bounds. |
+| `IMatchDilutionPort` | `src/domain/ports/dilution_port.ts` | Compares Exact vs. Broad/Phrase match types, detects hijacked clicks, computes CPC inflation ratios, and estimates lost budget. |
+| `IConversionShieldPort` | `src/domain/ports/shield_port.ts` | Registers `SafeListTerm` conversions, evaluates `CollisionMatchMode` (`EXACT`, `PHRASE_SUBSTRING`, `BROAD_TOKEN_SUBSET`), enforces Exact Bracket-Lock (`[term]`), guarantees `0` converting queries blocked. |
+| `IEconometricEnginePort` | `src/domain/ports/econometric_port.ts` | Computes live `BaselineAccountMetrics`, break-even bid ceilings (`CVR * Target CPA`), elasticity spectrums, and true Cobb-Douglas `ConvexReallocationYield`. |
+| `IAnalyticalDatabasePort` | `src/domain/ports/database_port.ts` | In-browser DuckDB-Wasm SQL execution, virtual table registration (`search_terms`, `token_matrix`, `safe_list`), and diagnostic presets. |
 
 ---
 
 ## 5. Worker IPC Protocol (`src/workers/protocol.ts`)
 
-- **Discriminated Unions**: All commands (`WorkerCommand`) and responses (`WorkerResponse`) are tagged unions with discriminant properties `type`.
-- **Zero-Copy Transfer Lists**: ArrayBuffers backing CSV chunks, WASM linear memory, and Apache Arrow IPC record batches are passed via `postMessage(message, [buffer])` transfer lists, eliminating structured clone latency.
+- **Discriminated Unions**: `WorkerCommand` and `WorkerResponse` are sealed discriminated unions keyed by `type`, carrying zero `any` types.
+- **Session & Chunk Pinning**: Streaming ingestion commands/responses propagate `sessionId` and lossless row-count telemetry (`rawRowsEvaluated`, `uniqueQueriesAggregated`).
+- **Zero-Copy Transferables**: `getTransferables` and `getResponseTransferables` extract every backing `ArrayBuffer` for `postMessage(msg, transferList)`.
 
 ---
 
@@ -97,8 +107,8 @@ SIEVE is engineered under the strict principles of **Clean Architecture** (Rober
 
 | Error Category | Domain / Source | Typical Cause | Handling & Fallback Strategy |
 |---|---|---|---|
-| `SchemaValidationError` | `src/utils/csvParser.ts` | Missing headers or corrupted CSV | Present non-destructive upload error banner in UI |
-| `WorkerExecutionError` | `src/workers/protocol.ts` | Thread panic or memory allocation failure | Reset worker slot without crashing main thread |
-| `DuckDBExecutionError` | `src/analytics/` | SQL syntax error or invalid column reference | Parse error and display styled alert in diagnostic drawer |
+| `SchemaValidationError` | `src/adapters/parsers/`, `src/utils/` | Missing headers or corrupted CSV | Transition lifecycle to `FAILURE`; display non-destructive upload error banner |
+| `WorkerExecutionError` | `src/workers/protocol.ts` | Thread panic or WASM memory allocation failure | Transition lifecycle to `FAILURE`; reset worker slot without crashing main thread |
+| `DuckDBExecutionError` | `src/analytics/` | SQL syntax/catalog/binder error or timeout | Surface categorized alert in diagnostic drawer |
 | `PersistenceError` | `src/storage/` | IndexedDB quota exceeded | Degrade gracefully to in-memory session state |
-| `AttestationFailure` | `src/crypto/attestation.ts` | SHA-256 hash mismatch or tampered audit report | Invalidate attestation badge; flag verification failure |
+| `AttestationFailure` | `src/crypto/` | SHA-256 digest mismatch or tampered audit report | Invalidate attestation badge; flag verification failure |

@@ -1,9 +1,9 @@
 /**
- * SIEVE Domain Core: Primitive Branded Types & Micro-Unit Signatures
+ * SIEVE Domain Core: Primitive Branded Types, Micro-Units & Lifecycle State Machine
  *
  * Provides nominal branding to enforce type safety across domain primitives,
- * preventing accidental cross-assignment of semantically distinct strings and numbers.
- * Eliminates IEEE-754 precision drift by establishing integer micro-units for currency.
+ * eliminates IEEE-754 precision drift via integer micro-units (`CurrencyMicros`),
+ * and models Ingestion & Engine execution as a 7-state discriminated union.
  */
 
 declare const __currencyMicrosBrand: unique symbol;
@@ -14,72 +14,100 @@ declare const __campaignIdBrand: unique symbol;
 declare const __adGroupIdBrand: unique symbol;
 declare const __tokenStringBrand: unique symbol;
 declare const __conversionCountBrand: unique symbol;
-
-/**
- * Nominal branded currency value represented in integer micro-units
- * (1,000,000 micros = 1.00 standard currency unit).
- * Eliminates IEEE-754 floating-point drift in ad spend and financial accounting.
- */
-export type CurrencyMicros = bigint & { readonly __brand: typeof __currencyMicrosBrand };
-
-/**
- * Nominal branded type representing a discrete count of search ad clicks.
- */
-export type ClickCount = number & { readonly __brand: typeof __clickCountBrand };
-
-/**
- * Nominal branded type representing a discrete count of ad impressions.
- */
-export type ImpressionCount = number & { readonly __brand: typeof __impressionCountBrand };
-
-/**
- * Nominal branded string representing an ad search query (raw or normalized).
- */
-export type QueryString = string & { readonly __brand: typeof __queryStringBrand };
-
-/**
- * Nominal branded string representing an advertising campaign identifier.
- */
-export type CampaignId = string & { readonly __brand: typeof __campaignIdBrand };
-
-/**
- * Nominal branded string representing an advertising ad group identifier.
- */
-export type AdGroupId = string & { readonly __brand: typeof __adGroupIdBrand };
-
-/**
- * Nominal branded string representing an individual parsed token or n-gram component.
- */
-export type TokenString = string & { readonly __brand: typeof __tokenStringBrand };
-
-/**
- * Nominal branded number representing conversion counts, supporting fractional attribution.
- */
-export type ConversionCount = number & { readonly __brand: typeof __conversionCountBrand };
-
-/**
- * Generic branded type helper for nominal tagging.
- */
+declare const __sessionIdBrand: unique symbol;
 declare const __genericBrand: unique symbol;
+
+/** Integer currency value in micro-units (1,000,000 micros = 1.00 currency unit; i64/u64 in Rust, bigint in TS). */
+export type CurrencyMicros = bigint & { readonly __brand: typeof __currencyMicrosBrand };
+/** Discrete count of search ad clicks. */
+export type ClickCount = number & { readonly __brand: typeof __clickCountBrand };
+/** Discrete count of ad impressions. */
+export type ImpressionCount = number & { readonly __brand: typeof __impressionCountBrand };
+/** Search query string (raw or normalized). */
+export type QueryString = string & { readonly __brand: typeof __queryStringBrand };
+/** Advertising campaign identifier. */
+export type CampaignId = string & { readonly __brand: typeof __campaignIdBrand };
+/** Advertising ad group identifier. */
+export type AdGroupId = string & { readonly __brand: typeof __adGroupIdBrand };
+/** Individual parsed token or n-gram component. */
+export type TokenString = string & { readonly __brand: typeof __tokenStringBrand };
+/** Attributed conversion count, supporting fractional attribution. */
+export type ConversionCount = number & { readonly __brand: typeof __conversionCountBrand };
+/** Deterministic ingestion/worker session identifier for chunk pinning. */
+export type SessionId = string & { readonly __brand: typeof __sessionIdBrand };
+
+/** Generic nominal branded type helper. */
 export type Branded<TValue, TTag extends string> = TValue & {
   readonly [__genericBrand]: TTag;
 };
 
-/**
- * Fixed conversion scale constant type representing 1,000,000 micro-units per base currency unit.
- */
+/** Fixed scale constant type representing 1,000,000 micro-units per base unit. */
 export type MicroScale = 1_000_000n;
 
 /**
+ * Exhaustive 7-state Ingestion & Engine lifecycle discriminator.
+ * Competing boolean flags are banned; transitions follow a deterministic directed graph.
+ */
+export type IngestionLifecycleStatus =
+  | 'IDLE'
+  | 'VALIDATING'
+  | 'STREAMING_CHUNKS'
+  | 'AGGREGATING_WASM'
+  | 'REGISTERING_DUCKDB'
+  | 'SUCCESS'
+  | 'FAILURE';
+
+/**
+ * Sealed discriminated union representing Ingestion & Engine execution state.
+ */
+export type IngestionLifecycleState =
+  | { readonly status: 'IDLE' }
+  | {
+      readonly status: 'VALIDATING';
+      readonly sessionId: SessionId;
+      readonly fileNames: readonly string[];
+      readonly totalBytes: number;
+    }
+  | {
+      readonly status: 'STREAMING_CHUNKS';
+      readonly sessionId: SessionId;
+      readonly chunksDispatched: number;
+      readonly totalChunks: number;
+      readonly bytesProcessed: number;
+      readonly totalBytes: number;
+      readonly rawRowsEvaluated: number;
+    }
+  | {
+      readonly status: 'AGGREGATING_WASM';
+      readonly sessionId: SessionId;
+      readonly rawRowsEvaluated: number;
+      readonly uniqueQueriesAggregated: number;
+    }
+  | {
+      readonly status: 'REGISTERING_DUCKDB';
+      readonly sessionId: SessionId;
+      readonly rawRowsEvaluated: number;
+      readonly uniqueQueriesAggregated: number;
+    }
+  | {
+      readonly status: 'SUCCESS';
+      readonly sessionId: SessionId;
+      readonly rawRowsEvaluated: number;
+      readonly uniqueQueriesAggregated: number;
+      readonly completedAtMs: number;
+    }
+  | {
+      readonly status: 'FAILURE';
+      readonly sessionId?: SessionId;
+      readonly failedAtStatus: Exclude<IngestionLifecycleStatus, 'IDLE' | 'SUCCESS' | 'FAILURE'>;
+      readonly code: string;
+      readonly message: string;
+      readonly recoverable: boolean;
+    };
+
+/**
  * Safely converts numerical values, currency strings, or BigInt amounts into micro-unit `CurrencyMicros`.
- * Eliminates IEEE-754 precision drift and prevents RangeError during BigInt conversion
- * by safely rounding floating-point amounts to the nearest integer before invoking BigInt().
- *
- * Invariants:
- * - NEVER pass a raw floating-point number directly to BigInt(). Always wrap with Math.round().
- * - When parsing strings like "175.5285", parse as float, scale to micros, round, and then cast:
- *   BigInt(Math.round(parseFloat(cleanString || "0") * 1_000_000))
- * - Supports negative numbers, zero, NaN (fallback to 0n), and edge cases cleanly.
+ * Eliminates IEEE-754 drift and RangeError by rounding scaled floats before casting to BigInt.
  */
 export function toCurrencyMicros(val: number | string | bigint | null | undefined): CurrencyMicros {
   if (val === null || val === undefined) return 0n as CurrencyMicros;
@@ -102,36 +130,17 @@ export function toCurrencyMicros(val: number | string | bigint | null | undefine
   return (isNegative && micros > 0n ? -micros : micros) as CurrencyMicros;
 }
 
-/**
- * Converts `CurrencyMicros` back to standard floating-point units.
- */
+/** Converts `CurrencyMicros` back to standard floating-point units for display formatting. */
 export function fromCurrencyMicros(micros: CurrencyMicros): number {
   return Number(micros) / 1_000_000;
 }
 
-/**
- * Conversion utility type signature to quantize a standard decimal number into `CurrencyMicros`.
- */
 export type ToMicrosFn = (amount: number) => CurrencyMicros;
-
-/**
- * Conversion utility type signature to convert `CurrencyMicros` back to standard floating-point units.
- */
 export type FromMicrosFn = (micros: CurrencyMicros) => number;
-
-/**
- * Conversion utility type signature to serialize `CurrencyMicros` to a string for IPC or wire transport.
- */
 export type SerializeMicrosFn = (micros: CurrencyMicros) => string;
-
-/**
- * Conversion utility type signature to deserialize string or bigint representations into `CurrencyMicros`.
- */
 export type DeserializeMicrosFn = (input: string | number | bigint) => CurrencyMicros;
 
-/**
- * Utility type to extract the underlying primitive type from a branded nominal type.
- */
+/** Extracts the underlying primitive type from a branded nominal type. */
 export type ExtractPrimitive<T> = T extends number & { readonly __brand: unknown }
   ? number
   : T extends string & { readonly __brand: unknown }

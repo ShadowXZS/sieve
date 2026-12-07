@@ -2,12 +2,12 @@
  * SIEVE Domain Core: Type Contracts & Schema Index
  *
  * Central domain exports adhering to Clean Architecture & Domain-Driven Design:
- * - Nominal branded primitive types (eliminating IEEE-754 precision drift)
- * - Search term entity models and platform targeting match types
- * - N-Gram aggregates and linguistic classifications
- * - Safety shield collision verdicts and negative exclusion rules
+ * - Nominal branded primitive types & 7-state IngestionLifecycleState
+ * - Search term entities, rawRowsEvaluated telemetry & AggregatedSearchQueryMetric
  * - Match dilution and CPC cannibalization records
- * - Econometric bid elasticity spectrum and convex reallocation yield
+ * - N-Gram aggregates, stopword masking & FragmentedLongTail contracts
+ * - Safety shield CollisionMatchMode, collision verdicts & exclusion rules
+ * - Econometric bid elasticity, BaselineAccountMetrics & Cobb-Douglas yield
  * - DuckDB analytical virtual table relational schemas
  */
 

@@ -7,9 +7,7 @@
  * 3. `safe_list`: High-converting terms shielded from negative keyword exclusion.
  */
 
-/**
- * Supported SQL primitive types within DuckDB virtual analytical tables.
- */
+/** Supported SQL primitive types within DuckDB virtual analytical tables. */
 export type DuckDbSqlType =
   | 'VARCHAR'
   | 'BIGINT'
@@ -18,23 +16,15 @@ export type DuckDbSqlType =
   | 'BOOLEAN'
   | 'TIMESTAMP';
 
-/**
- * Column descriptor for relational schema definition and validation.
- */
+/** Column descriptor for relational schema definition and validation. */
 export interface DuckDbColumnDescriptor<TName extends string = string> {
-  /** Column identifier name in SQL queries. */
   readonly name: TName;
-  /** Relational SQL data type. */
   readonly type: DuckDbSqlType;
-  /** Whether the column allows null values. */
   readonly nullable: boolean;
-  /** Documentation describing column semantics. */
   readonly description: string;
 }
 
-/**
- * Relational row schema for the `search_terms` DuckDB virtual table.
- */
+/** Relational row schema for the `search_terms` DuckDB virtual table. */
 export interface SearchTermsTableRow {
   readonly query: string;
   readonly campaign: string;
@@ -49,9 +39,7 @@ export interface SearchTermsTableRow {
   readonly has_collision: boolean;
 }
 
-/**
- * Relational row schema for the `token_matrix` DuckDB virtual table.
- */
+/** Relational row schema for the `token_matrix` DuckDB virtual table. */
 export interface TokenMatrixTableRow {
   readonly token: string;
   readonly gram_degree: number;
@@ -64,9 +52,7 @@ export interface TokenMatrixTableRow {
   readonly wilson_score_upper: number;
 }
 
-/**
- * Relational row schema for the `safe_list` DuckDB virtual table.
- */
+/** Relational row schema for the `safe_list` DuckDB virtual table. */
 export interface SafeListTableRow {
   readonly term: string;
   readonly conversions: number;
@@ -74,29 +60,21 @@ export interface SafeListTableRow {
   readonly created_at: bigint;
 }
 
-/**
- * Relational table schema definition contract.
- */
+/** Relational table schema definition contract. */
 export interface DuckDbTableContract<
   TTableName extends string = string,
   TRow extends object = object,
 > {
-  /** Table identifier in DuckDB catalog. */
   readonly tableName: TTableName;
-  /** Standard DDL SQL statement for table creation. */
   readonly ddl: string;
-  /** Ordered list of column metadata descriptors. */
   readonly columns: readonly DuckDbColumnDescriptor[];
-  /** Phantom row type descriptor for static type inference. */
   readonly _row?: TRow;
 }
 
-/** Table identifier literals */
 export type SearchTermsTableName = 'search_terms';
 export type TokenMatrixTableName = 'token_matrix';
 export type SafeListTableName = 'safe_list';
 
-/** DDL SQL String for `search_terms` */
 export const SEARCH_TERMS_DDL = `CREATE TABLE IF NOT EXISTS search_terms (
   query VARCHAR NOT NULL,
   campaign VARCHAR NOT NULL,
@@ -111,7 +89,6 @@ export const SEARCH_TERMS_DDL = `CREATE TABLE IF NOT EXISTS search_terms (
   has_collision BOOLEAN NOT NULL
 );` as const;
 
-/** DDL SQL String for `token_matrix` */
 export const TOKEN_MATRIX_DDL = `CREATE TABLE IF NOT EXISTS token_matrix (
   token VARCHAR NOT NULL,
   gram_degree INTEGER NOT NULL,
@@ -124,7 +101,6 @@ export const TOKEN_MATRIX_DDL = `CREATE TABLE IF NOT EXISTS token_matrix (
   wilson_score_upper DOUBLE NOT NULL
 );` as const;
 
-/** DDL SQL String for `safe_list` */
 export const SAFE_LIST_DDL = `CREATE TABLE IF NOT EXISTS safe_list (
   term VARCHAR NOT NULL,
   conversions DOUBLE NOT NULL,
@@ -136,9 +112,7 @@ export type SearchTermsTableContract = DuckDbTableContract<SearchTermsTableName,
 export type TokenMatrixTableContract = DuckDbTableContract<TokenMatrixTableName, TokenMatrixTableRow>;
 export type SafeListTableContract = DuckDbTableContract<SafeListTableName, SafeListTableRow>;
 
-/**
- * Virtual schema catalog mapping all DuckDB analytical tables.
- */
+/** Virtual schema catalog mapping all DuckDB analytical tables. */
 export interface DuckDbVirtualCatalog {
   readonly searchTerms: SearchTermsTableContract;
   readonly tokenMatrix: TokenMatrixTableContract;

@@ -1,61 +1,79 @@
 /**
- * SIEVE Domain Core: Econometric Modeling & Bid Elasticity Spectrum
+ * SIEVE Domain Core: Econometric Modeling, Live Baselines & Cobb-Douglas Yield
  *
- * Models the econometric bid elasticity spectrum, non-linear diminishing returns,
- * and convex capital reallocation yield.
- * All monetary values use integer micro-units to guarantee financial precision.
+ * Codifies:
+ * - DEFECT-02: True Cobb-Douglas diminishing returns `deltaConversions = (recoveredWaste / marginalCpa) ^ gamma`
+ *   (e.g., `(883905.56 / 50.00) ^ 0.75 = 1533.12`), banning linear scaling.
+ * - DEFECT-03: `BaselineAccountMetrics` computed exclusively from live ingested data,
+ *   banning hardcoded `$100.00` CPA, `1.5x` ROAS, `44,195`, or `100,000` fallbacks.
  */
 
 import type { CurrencyMicros } from './primitives.ts';
 
-/**
- * Econometric elasticity zone classifying marginal bid efficiency.
- * - `PROFITABLE`: Bids operate below optimal ceiling where marginal revenue exceeds marginal cost.
- * - `DIMINISHING`: Bids operate near boundary where conversion volume gains exhibit diminishing returns.
- * - `DEAD_ZONE`: Bids operate beyond optimal ceiling, incurring CPA inflation without incremental conversion yield.
- */
+/** Econometric elasticity zone classifying marginal bid efficiency. */
 export type ElasticityZone = 'PROFITABLE' | 'DIMINISHING' | 'DEAD_ZONE';
+
+/**
+ * Live account-level baseline metrics computed exclusively from ingested search term records.
+ * Hardcoded fallbacks (`$100.00` CPA, `1.5x` ROAS, `44,195` or `100,000`) are strictly forbidden.
+ */
+export interface BaselineAccountMetrics {
+  /** Sum of all ingested search term spend in integer micro-units. */
+  readonly totalSpendMicros: CurrencyMicros;
+  /** Sum of all attributed conversions from live ingested rows. */
+  readonly totalConversions: number;
+  /** Sum of all attributed conversion revenue in integer micro-units. */
+  readonly totalRevenueMicros: CurrencyMicros;
+  /** Live realized baseline CPA (`totalSpendMicros / totalConversions`) in micro-units (0n when conversions <= 0). */
+  readonly baselineCpaMicros: CurrencyMicros;
+  /** Live realized baseline ROAS (`totalRevenueMicros / totalSpendMicros`, 0 when spend <= 0n). */
+  readonly baselineRoas: number;
+  /** Provenance marker confirming live dataset derivation rather than synthetic constants. */
+  readonly source: 'LIVE_INGESTED_DATA';
+}
 
 /**
  * Bid elasticity spectrum modeling cost boundary dynamics between converting and non-converting auctions.
  */
 export interface BidElasticitySpectrum {
-  /** Median cost-per-click for queries generating at least one conversion in integer micro-units. */
   readonly convertingMedianCpcMicros: CurrencyMicros;
-  /** Median cost-per-click for non-converting queries in integer micro-units. */
   readonly nonConvertingMedianCpcMicros: CurrencyMicros;
-  /** Difference between converting median CPC and non-converting median CPC in integer micro-units. */
   readonly cpcBoundaryDeltaMicros: CurrencyMicros;
-  /** Mathematically optimal bid ceiling to maximize conversions while mitigating dead-zone spend in integer micro-units. */
   readonly optimalBidCeilingMicros: CurrencyMicros;
-  /** Classified elasticity zone based on current account bidding behavior. */
   readonly elasticityZone: ElasticityZone;
-  /** Maximum observed CPC across analyzed search queries in integer micro-units. */
   readonly maxObservedCpcMicros?: CurrencyMicros;
 }
 
 /**
- * Convex yield model projecting incremental conversion gains from reallocating eliminated waste.
+ * Convex capital reallocation yield model enforcing true Cobb-Douglas diminishing returns:
+ * `deltaConversions = (recoveredWaste / marginalCpa) ^ gamma`, with `gamma` in `[0.70, 0.85]`.
  */
 export interface ConvexReallocationYield {
-  /** Historical baseline conversion count before negative keyword optimization. */
+  /** Historical live baseline conversion count before negative keyword optimization. */
   readonly baselineConversions: number;
-  /** Projected total conversions after reallocating recovered waste into top-performing queries. */
+  /** Projected total conversions: `baselineConversions + deltaConversions`. */
   readonly projectedConversions: number;
-  /**
-   * Diminishing returns elasticity coefficient (standard domain parameter: 0.70 to 0.85).
-   * Models non-linear auction saturation according to the Cobb-Douglas production function.
-   */
+  /** Diminishing returns elasticity exponent gamma (standard domain parameter: 0.70 to 0.85). */
   readonly elasticityCoefficient: number;
-  /** Target cost-per-acquisition benchmark in integer micro-units. */
+  /** Target or marginal cost-per-acquisition benchmark in integer micro-units. */
   readonly targetCpaMicros: CurrencyMicros;
-  /** Projected Return On Ad Spend (ROAS) lift percentage (e.g., 0.22 represents 22% improvement). */
+  /** Projected Return On Ad Spend (ROAS) lift ratio derived from live baseline metrics. */
   readonly projectedRoasLift: number;
-  /** Projected incremental conversions generated by capital reallocation. */
+  /** True Cobb-Douglas incremental conversion yield `(recoveredWaste / marginalCpa) ^ gamma`. */
+  readonly deltaConversions?: number;
+  /** Incremental conversions generated by capital reallocation (mirrors `deltaConversions`). */
   readonly incrementalConversions?: number;
+  /** Recovered waste capital reallocated into converting traffic in integer micro-units. */
+  readonly recoveredWasteMicros?: CurrencyMicros;
+  /** Marginal CPA denominator used in Cobb-Douglas power scaling in integer micro-units. */
+  readonly marginalCpaMicros?: CurrencyMicros;
+  /** Live account baseline metrics underpinning yield and ROAS lift calculations. */
+  readonly baselineMetrics?: BaselineAccountMetrics;
+  /** Explicit formula discriminator prohibiting linear `waste / cpa * gamma` drift. */
+  readonly reallocationFormula?: 'COBB_DOUGLAS_POWER';
   /** Annualized monetary recovery yield in integer micro-units. */
   readonly annualizedRecoveryMicros?: CurrencyMicros;
-  /** Efficiency multiplier ratio comparing projected yield over baseline spend. */
+  /** Efficiency multiplier ratio comparing projected yield over baseline conversions. */
   readonly efficiencyMultiplier?: number;
 }
 
@@ -63,12 +81,8 @@ export interface ConvexReallocationYield {
  * Four-tier spend waterfall categorization for executive capital governance.
  */
 export interface SpendWaterfallSpectrum {
-  /** Total analyzed account expenditure in integer micro-units. */
   readonly totalSpendMicros: CurrencyMicros;
-  /** Tier 1: Confirmed waste bleed (zero-conversion high-spend terms) in integer micro-units. */
   readonly wasteSpendMicros: CurrencyMicros;
-  /** Tier 2: Safe-list protected spend (confirmed converting terms) in integer micro-units. */
   readonly securedSpendMicros: CurrencyMicros;
-  /** Tier 3: Exploratory risk spend (sub-sample or high CPC auction queries) in integer micro-units. */
   readonly exploratorySpendMicros: CurrencyMicros;
 }

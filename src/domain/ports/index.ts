@@ -2,10 +2,10 @@
  * SIEVE Domain Core: Port Interfaces Index
  *
  * Clean Architecture decoupled port contracts for core computation engines:
- * - INgramTokenizerPort: Search term decomposition, intent classification, stopword masking, Wilson bounds.
+ * - ITokenizerPort / INgramTokenizerPort: N-gram decomposition, stopword masking, FragmentedLongTail, Wilson bounds.
  * - IMatchDilutionPort: Query match type comparison, hijacked click detection, CPC inflation, lost budget.
- * - IConversionShieldPort: Safe-list registration, collision verdicts, exact bracket-lock fallback.
- * - IEconometricEnginePort: Break-even bid ceilings, elasticity spectrum mapping, convex reallocation yield.
+ * - IConversionShieldPort / IGoogleAdsCollisionShieldPort: Safe-list collision guard & Exact Bracket-Lock fallback.
+ * - IEconometricEnginePort: Live baselines, break-even bid ceilings, Cobb-Douglas convex reallocation yield.
  * - IAnalyticalDatabasePort: In-browser SQL querying, virtual table registration, diagnostic preset audits.
  */
 
