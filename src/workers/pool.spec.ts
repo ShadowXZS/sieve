@@ -7,8 +7,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import http from 'node:http';
+import { SieveWasmBridge } from '../sieve.ts';
 import { SieveWorkerPool } from './worker_pool.ts';
-import type { WorkerCommand } from './protocol.ts';
+import { WorkerExecutionError, type WorkerCommand } from './protocol.ts';
 
 const sampleCsv = [
   'Search term,Match type,Campaign,Ad group,Impressions,Clicks,Cost,Conversions,Conv. value',
@@ -143,5 +145,88 @@ test('WorkerCommand contract suite -> executes schema, math, guard, and reset co
     for (const tc of commandCases) tc.check(await pool.execute(tc.cmd));
   } finally {
     await pool.terminateAll();
+  }
+});
+
+test('SieveWasmBridge.init & SieveWorkerPool INIT_WASM -> support explicit ArrayBuffer/Uint8Array bytes and absolute HTTP URL string', async () => {
+  const wasmPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../Public/sieve_core_bg.wasm');
+  const wasmBytes = new Uint8Array(await fs.readFile(wasmPath));
+  const fromBytes = await SieveWasmBridge.init(wasmBytes);
+  assert.strictEqual(fromBytes.detectSchema('Search term,Clicks,Cost\nshoes,10,5.00\n'), 1, 'Uint8Array init must decode Google Ads schema');
+
+  let wasmFetchCount = 0;
+  const server = http.createServer((_req, res) => {
+    wasmFetchCount += 1;
+    res.writeHead(200, { 'Content-Type': 'application/wasm' });
+    res.end(wasmBytes);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const wasmUrl = `http://127.0.0.1:${addr.port}/sieve_core_bg.wasm`;
+
+  const pool = new SieveWorkerPool({ concurrency: 2, wasmUrl });
+  try {
+    const fromUrl = await SieveWasmBridge.init(wasmUrl);
+    assert.strictEqual(fromUrl.detectSchema('Search term,Clicks,Cost\nshoes,10,5.00\n'), 1, 'Absolute URL init must fetch and compile WASM');
+
+    const initUrlRes = await pool.execute<{ type: string }>({ type: 'INIT_WASM', requestId: 'init_url', wasmUrl } as unknown as WorkerCommand);
+    assert.strictEqual(initUrlRes.type, 'INIT_WASM_SUCCESS', 'Worker INIT_WASM with wasmUrl must succeed');
+    assert.ok(wasmFetchCount >= 2, `Expected >=2 HTTP WASM fetches (direct + worker), got ${wasmFetchCount}`);
+
+    const wasmBufCopy = wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength);
+    const initBufRes = await pool.execute<{ type: string }>({ type: 'INIT_WASM', requestId: 'init_buf', wasmBuffer: wasmBufCopy });
+    assert.strictEqual(initBufRes.type, 'INIT_WASM_SUCCESS', 'Worker INIT_WASM with wasmBuffer must succeed');
+    assert.strictEqual(wasmBufCopy.byteLength, 0, 'INIT_WASM wasmBuffer must transfer cleanly');
+
+    const wilson = await pool.execute<{ type: string; bounds: { upper: number } }>({ type: 'CALCULATE_WILSON_SCORE', requestId: 'w_after_init', trials: 100, successes: 0, z: 1.96 });
+    assert.ok(wilson.type === 'CALCULATE_WILSON_SCORE_RESULT' && wilson.bounds.upper > 0, 'Worker must execute WASM after explicit INIT_WASM');
+  } finally {
+    await pool.terminateAll();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('SieveWorkerPool browser Worker initialization & onerror -> dispatches resolved WASM URL and preserves root exception message + location', async () => {
+  const g = globalThis as unknown as { Worker?: unknown; location?: { origin?: string } };
+  const prevWorker = g.Worker;
+  const prevLocation = g.location;
+  const postedInitMessages: Array<{ type?: string; wasmUrl?: string }> = [];
+  let scenario: 'message' | 'error_obj' = 'message';
+
+  class FakeWorker {
+    public onmessage: ((e: MessageEvent) => void) | null = null;
+    public onerror: ((e: ErrorEvent) => void) | null = null;
+    public onmessageerror: ((e: MessageEvent) => void) | null = null;
+    public postMessage(msg: { type?: string; wasmUrl?: string }): void {
+      if (msg?.type === 'INIT_WASM') { postedInitMessages.push(msg); return; }
+      queueMicrotask(() => {
+        if (scenario === 'message') {
+          this.onerror?.({ message: 'Failed to load module script: unexpected token', filename: 'http://localhost:3000/assets/sieve.worker-abc.js', lineno: 14 } as ErrorEvent);
+        } else {
+          this.onerror?.({ message: '', error: new Error('WASM magic header mismatch'), filename: 'http://localhost:3000/assets/sieve.worker-abc.js', lineno: 88 } as ErrorEvent);
+        }
+      });
+    }
+    public terminate(): void {}
+  }
+
+  g.Worker = FakeWorker;
+  g.location = { origin: 'http://localhost:3000' };
+  const pool = new SieveWorkerPool({ concurrency: 2 });
+  try {
+    let caughtA: Error | null = null;
+    try { await pool.executeChunk('err-1', new TextEncoder().encode('Search term,Clicks,Cost\na,1,1\n').buffer, true); } catch (err) { caughtA = err as Error; }
+    assert.ok(caughtA instanceof WorkerExecutionError, 'Must reject with WorkerExecutionError');
+    assert.ok(caughtA.message.includes('Failed to load module script: unexpected token') && caughtA.message.includes('sieve.worker-abc.js:14'), `Expected event.message and filename:lineno, got: ${caughtA.message}`);
+    assert.ok(postedInitMessages.some((m) => m.type === 'INIT_WASM' && m.wasmUrl === 'http://localhost:3000/sieve_core_bg.wasm'), 'Browser worker must receive INIT_WASM with resolved absolute origin URL');
+
+    scenario = 'error_obj';
+    let caughtB: Error | null = null;
+    try { await pool.executeChunk('err-2', new TextEncoder().encode('Search term,Clicks,Cost\na,1,1\n').buffer, true); } catch (err) { caughtB = err as Error; }
+    assert.ok(caughtB instanceof WorkerExecutionError && caughtB.message.includes('WASM magic header mismatch') && caughtB.message.includes('sieve.worker-abc.js:88'), `Expected event.error.message fallback and filename:lineno, got: ${caughtB?.message}`);
+  } finally {
+    await pool.terminateAll();
+    if (prevWorker === undefined) delete g.Worker; else g.Worker = prevWorker;
+    if (prevLocation === undefined) delete g.location; else g.location = prevLocation;
   }
 });

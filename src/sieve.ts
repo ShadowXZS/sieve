@@ -157,14 +157,22 @@ export class SieveWasmBridge {
     return bridge;
   }
 
+  private static resolveSourceUrl(source: string | URL): string | URL {
+    if (typeof source !== 'string' || !source.startsWith('/')) return source;
+    const origin = typeof globalThis !== 'undefined' ? globalThis.location?.origin : undefined;
+    return origin && origin !== 'null' ? new URL(source, origin).href : source;
+  }
+
   public static async init(source: BufferSource | WebAssembly.Module | Response | URL | string): Promise<SieveWasmBridge> {
+    if (!source) throw new SieveWasmError('WASM_INIT_ERROR', 'Missing WebAssembly source');
     const holder: { exports?: SieveCoreWasmExports } = {}, imports = SieveWasmBridge.createImports(holder);
     try {
       if (source instanceof WebAssembly.Module) return SieveWasmBridge.finalize(await WebAssembly.instantiate(source, imports), holder);
       let rawBuffer: BufferSource;
       if (typeof source === 'string' || source instanceof URL) {
-        const res = await fetch(source);
-        if (!res.ok) throw new SieveWasmError('WASM_INIT_ERROR', `Failed to fetch WASM (${res.status})`);
+        const target = SieveWasmBridge.resolveSourceUrl(source);
+        const res = await fetch(target);
+        if (!res.ok) throw new SieveWasmError('WASM_INIT_ERROR', `Failed to fetch WASM from ${String(target)} (${res.status})`);
         rawBuffer = await res.arrayBuffer();
       } else if (source instanceof Response) {
         if (!source.ok) throw new SieveWasmError('WASM_INIT_ERROR', `Invalid WASM Response (${source.status})`);

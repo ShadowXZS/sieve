@@ -11,7 +11,7 @@ export type WorkerIngestMessage =
   | { type: 'SUCCESS'; recordBatches: Uint8Array[]; recordCount: number; keywords: PersistedNegativeKeyword[] }
   | { type: 'ERROR'; message: string; stack?: string };
 export type IngestCommand = { type: 'INGEST_CHUNK'; chunkBuffer: ArrayBuffer; isFinal: boolean; totalBytes: number; bytesProcessed: number; targetCPA?: number } | { type: 'RESET' };
-export interface WorkerPoolOptions { concurrency?: number; }
+export interface WorkerPoolOptions { concurrency?: number; wasmUrl?: string; wasmBuffer?: ArrayBuffer; }
 export interface IngestChunkResult { recordBatches: Uint8Array[]; recordCount: number; keywords: PersistedNegativeKeyword[]; workerId?: number; rawRowsEvaluated?: number; uniqueQueriesAggregated?: number; }
 export interface IngestOptions { sessionId?: string; chunkIndex?: number; totalChunks?: number; totalBytes?: number; bytesProcessed?: number; targetCPA?: number; onProgress?: (msg: WorkerIngestMessage) => void; onError?: (err: Error) => void; }
 export interface SqlResult { columns: string[]; rows: Array<Record<string, unknown>>; rowCount: number; executionTimeMs: number; }
@@ -20,17 +20,27 @@ export function clampConcurrency(options?: WorkerPoolOptions): number {
   const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
   return Math.min(16, Math.max(2, options?.concurrency ?? hw));
 }
-
 export function extractTransferables(command: unknown): Transferable[] {
   const cmd = command as Record<string, unknown> | null;
   return cmd && typeof cmd.type === 'string' ? getTransferables(command as WorkerCommand) : [];
 }
-
 interface QueuedTask {
   command: Record<string, unknown>; transferables: Transferable[]; targetWorkerId?: number;
   onProgress?: (msg: WorkerResponse) => void; resolve: (value: unknown) => void; reject: (reason?: unknown) => void;
 }
+interface WasmInitConfig { wasmUrl?: string; wasmBuffer?: ArrayBuffer; }
 interface RawWorkerHandle { postMessage: (msg: unknown, transfer?: Transferable[]) => void; terminate: () => Promise<number | void> | void; }
+
+function resolveWasmAssetUrl(explicitUrl?: string): string | undefined {
+  if (explicitUrl) return explicitUrl;
+  const origin = typeof globalThis !== 'undefined' ? globalThis.location?.origin : undefined;
+  return origin && origin !== 'null' ? new URL('/sieve_core_bg.wasm', origin).href : undefined;
+}
+function formatWorkerErrorEvent(e: ErrorEvent): string {
+  const errObj = e.error as { message?: string } | undefined;
+  const msg = (e.message && e.message.trim()) || (errObj?.message && errObj.message.trim()) || 'Worker thread execution crashed';
+  return `${msg}${e.filename ? ` (${e.filename}${e.lineno ? `:${e.lineno}` : ''})` : ''}`;
+}
 
 class WorkerSlot {
   public readonly id: number;
@@ -40,52 +50,58 @@ class WorkerSlot {
   private currentResolve: ((v: unknown) => void) | null = null;
   private currentReject: ((r?: unknown) => void) | null = null;
   private currentProgress: ((msg: WorkerResponse) => void) | null = null;
+  private readonly getWasmInit?: () => WasmInitConfig;
 
-  constructor(id: number) { this.id = id; }
+  constructor(id: number, getWasmInit?: () => WasmInitConfig) { this.id = id; this.getWasmInit = getWasmInit; }
+
+  private bootstrapWasm(handle: RawWorkerHandle, isBrowser: boolean): void {
+    const cfg = this.getWasmInit?.();
+    if (cfg?.wasmBuffer) { const buf = cfg.wasmBuffer.slice(0); handle.postMessage({ type: 'INIT_WASM', requestId: '__init__', wasmBuffer: buf }, [buf]); return; }
+    const url = cfg?.wasmUrl ?? (isBrowser ? resolveWasmAssetUrl() : undefined);
+    if (url) handle.postMessage({ type: 'INIT_WASM', requestId: '__init__', wasmUrl: url });
+  }
 
   private ensureHandle(): RawWorkerHandle {
     if (this.handle) return this.handle;
-    const url = new URL('./sieve.worker.ts', import.meta.url);
+    const deser = () => this.failInflight(new WorkerExecutionError('Message deserialization error', 'WORKER_ERROR', this.id));
     if (typeof Worker !== 'undefined') {
-      const w = new Worker(url, { type: 'module' });
+      const w = new Worker(new URL('./sieve.worker.ts', import.meta.url), { type: 'module' });
       w.onmessage = (e: MessageEvent<WorkerResponse>) => this.handleMessage(e.data);
-      w.onerror = (e: ErrorEvent) => this.failInflight(new WorkerExecutionError(e.message || 'Worker thread execution crashed', 'WORKER_ERROR', this.id));
-      w.onmessageerror = () => this.failInflight(new WorkerExecutionError('Message deserialization error', 'WORKER_ERROR', this.id));
-      return (this.handle = { postMessage: (m, t) => w.postMessage(m, t || []), terminate: () => w.terminate() });
+      w.onerror = (e: ErrorEvent) => { this.handle = null; w.terminate(); this.failInflight(new WorkerExecutionError(formatWorkerErrorEvent(e), 'WORKER_ERROR', this.id)); };
+      w.onmessageerror = deser;
+      this.handle = { postMessage: (m, t) => w.postMessage(m, t || []), terminate: () => w.terminate() };
+      this.bootstrapWasm(this.handle, true);
+      return this.handle;
     }
     const nt = typeof process !== 'undefined' && process.versions?.node ? process.getBuiltinModule('node:worker_threads') : undefined;
     if (!nt) throw new Error('Worker threads unavailable in current runtime');
-    const nw = new nt.Worker(url, { execArgv: ['--import', 'tsx'], workerData: { workerId: this.id } });
+    const workerSpec = './sieve.worker.ts';
+    const nw = new nt.Worker(new URL(workerSpec, import.meta.url), { execArgv: ['--import', 'tsx'], workerData: { workerId: this.id } });
     nw.on('message', (data: WorkerResponse) => this.handleMessage(data));
-    nw.on('error', (err: Error) => this.failInflight(new WorkerExecutionError(err.message, 'WORKER_ERROR', this.id)));
-    nw.on('messageerror', () => this.failInflight(new WorkerExecutionError('Message deserialization error', 'WORKER_ERROR', this.id)));
-    return (this.handle = { postMessage: (m, t) => nw.postMessage(m, (t || []) as import('node:worker_threads').TransferListItem[]), terminate: () => nw.terminate() });
+    nw.on('error', (err: Error) => { this.handle = null; this.failInflight(new WorkerExecutionError(err.message, 'WORKER_ERROR', this.id)); });
+    nw.on('messageerror', deser);
+    this.handle = { postMessage: (m, t) => nw.postMessage(m, (t || []) as import('node:worker_threads').TransferListItem[]), terminate: () => nw.terminate() };
+    this.bootstrapWasm(this.handle, false);
+    return this.handle;
   }
 
   private handleMessage(res: WorkerResponse): void {
     res.workerId = this.id;
+    if (res.requestId === '__init__') { if (res.type === 'TASK_ERROR' || res.type === 'WORKER_ERROR') this.failInflight(new WorkerExecutionError(res.error, res.code || 'WASM_INIT_ERROR', this.id)); return; }
     if (res.type === 'INGEST_CHUNK_PROGRESS' || res.type === 'INGEST_PROGRESS' || res.type === 'LIFECYCLE_STATE_TRANSITION') { this.currentProgress?.(res); return; }
     const resolve = this.currentResolve, reject = this.currentReject;
     this.currentResolve = null; this.currentReject = null; this.currentProgress = null;
     if (res.type === 'TASK_ERROR' || res.type === 'WORKER_ERROR') reject?.(new WorkerExecutionError(res.error, res.code || 'TASK_ERROR', this.id));
     else resolve?.(res);
   }
-
-  private failInflight(err: Error): void {
-    const reject = this.currentReject;
-    this.currentResolve = null; this.currentReject = null; this.currentProgress = null;
-    reject?.(err);
-  }
-
+  private failInflight(err: Error): void { const reject = this.currentReject; this.currentResolve = null; this.currentReject = null; this.currentProgress = null; reject?.(err); }
   public dispatch(cmd: Record<string, unknown>, transferables: Transferable[], resolve: (v: unknown) => void, reject: (r?: unknown) => void, onProgress?: (m: WorkerResponse) => void): void {
     this.busy = true; this.currentResolve = resolve; this.currentReject = reject; this.currentProgress = onProgress ?? null;
     try { this.ensureHandle().postMessage(cmd, transferables); } catch (err) { this.failInflight(err instanceof Error ? err : new Error(String(err))); }
   }
-
   public async terminate(): Promise<void> {
     if (this.terminated) return;
-    this.terminated = true;
-    this.failInflight(new Error(`WorkerSlot ${this.id} terminated`));
+    this.terminated = true; this.failInflight(new Error(`WorkerSlot ${this.id} terminated`));
     if (this.handle) await this.handle.terminate();
   }
 }
@@ -98,10 +114,12 @@ export class SieveWorkerPool {
   private roundRobinIdx = 0;
   private sqlWorkerId = 0;
   private terminated = false;
+  private readonly wasmInitOpts: WasmInitConfig;
 
   constructor(options?: WorkerPoolOptions) {
     this.concurrency = clampConcurrency(options);
-    for (let i = 0; i < this.concurrency; i++) this.workers.push(new WorkerSlot(i));
+    this.wasmInitOpts = { wasmUrl: options?.wasmUrl, wasmBuffer: options?.wasmBuffer };
+    for (let i = 0; i < this.concurrency; i++) this.workers.push(new WorkerSlot(i, () => this.wasmInitOpts));
   }
 
   public get activeWorkersCount(): number { return this.workers.filter((w) => !w.terminated).length; }
@@ -147,7 +165,6 @@ export class SieveWorkerPool {
     opts.onProgress?.({ type: 'SUCCESS', recordBatches, recordCount: res.recordCount ?? 0, keywords: res.keywords ?? [] });
     return { res, recordBatches };
   }
-
   public async executeChunk(taskId: string, chunkBuffer: ArrayBuffer, isFinal: boolean, options?: IngestOptions): Promise<IngestChunkResult> {
     if (this.terminated) throw new Error('Worker initialization failed: Worker pool terminated. Click to retry.');
     try {
@@ -158,18 +175,17 @@ export class SieveWorkerPool {
       return { recordBatches, recordCount: res.recordCount ?? 0, keywords: res.keywords ?? [], workerId: res.workerId, rawRowsEvaluated: res.rawRowsEvaluated, uniqueQueriesAggregated: res.uniqueQueriesAggregated };
     } catch (err: unknown) {
       const raw = err instanceof Error ? err.message : String(err);
-      const formatted = new WorkerExecutionError(raw.includes('Click to retry') ? raw : `Worker initialization failed: ${raw}. Click to retry.`, raw.includes('PARSE_ERROR') ? 'PARSE_ERROR' : 'TASK_ERROR');
+      const code = raw.includes('PARSE_ERROR') ? 'PARSE_ERROR' : (err instanceof WorkerExecutionError ? err.code : 'TASK_ERROR');
+      const formatted = new WorkerExecutionError(raw.includes('Click to retry') ? raw : `Worker initialization failed: ${raw}. Click to retry.`, code, err instanceof WorkerExecutionError ? err.workerId : undefined);
       options?.onProgress?.({ type: 'ERROR', message: formatted.message });
       options?.onError?.(formatted);
       throw formatted;
     }
   }
-
   public async executeIngestion(taskId: string, chunkBuffer: ArrayBuffer, isFinal: boolean, workerId?: number, targetCPA?: number, onProgress?: (msg: WorkerIngestMessage) => void, sessionId?: string): Promise<{ statusCode: number; workerId: number; bytesConsumed: number; keywords: PersistedNegativeKeyword[]; rawRowsEvaluated?: number; uniqueQueriesAggregated?: number }> {
     const byteLen = chunkBuffer.byteLength, { res } = await this.runIngestChunk(taskId, chunkBuffer, isFinal, { workerId, sessionId, totalBytes: byteLen, bytesProcessed: 0, targetCPA, onProgress });
     return { statusCode: res.statusCode ?? 0, workerId: res.workerId ?? 0, bytesConsumed: res.bytesConsumed ?? byteLen, keywords: res.keywords ?? [], rawRowsEvaluated: res.rawRowsEvaluated, uniqueQueriesAggregated: res.uniqueQueriesAggregated };
   }
-
   public async parseAndIngest(csvBuffer: ArrayBuffer, options?: { minClicks?: number; confidenceThreshold?: number; targetCPA?: number; sessionId?: string }): Promise<{ recordCount: number; candidates: WorkerCandidate[]; arrowIpcBuffer: ArrayBuffer; tokensCount: number }> {
     if (this.terminated) throw new Error('SieveWorkerPool has been terminated');
     if (csvBuffer.byteLength < 8) return this.execute({ type: 'PARSE_AND_INGEST', requestId: `req_${Date.now()}`, buffer: csvBuffer });
@@ -187,14 +203,12 @@ export class SieveWorkerPool {
     }
     return this.execute({ type: 'PARSE_AND_INGEST', requestId: `req_${Date.now()}`, buffer: csvBuffer, ...options });
   }
-
   public async refilterThresholds(options: { minClicks: number; confidenceThreshold: number; targetCPA?: number; sessionId?: string }): Promise<{ candidates: WorkerCandidate[]; durationMs: number; reparsed: boolean }> {
     if (this.terminated) throw new Error('SieveWorkerPool has been terminated');
     const t0 = performance.now(), cmd: WorkerCommand = { type: 'REFILTER_THRESHOLDS', requestId: `refilter_${Date.now()}`, ...options };
     const results = await Promise.all(this.workers.filter((w) => !w.terminated).map((w) => this.execute<{ candidates?: WorkerCandidate[] }>(cmd, w.id)));
     return { candidates: results.flatMap((r) => r.candidates || []), durationMs: performance.now() - t0, reparsed: false };
   }
-
   public async executeSQL(query: string, workerId?: number): Promise<SqlResult> { return this.execute<SqlResult>({ type: 'RUN_QUERY', requestId: `sql_${Date.now()}`, query }, workerId ?? this.sqlWorkerId); }
   public async unlinkTables(workerId?: number): Promise<void> {
     if (workerId !== undefined) { await this.execute({ type: 'UNLINK_TABLES', requestId: `unlink_${Date.now()}` }, workerId); return; }

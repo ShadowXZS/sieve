@@ -10,7 +10,7 @@ import { config } from '../config/env.ts';
 import type { SessionId } from '../domain/types/index.ts';
 import { useSieveStore } from '../state/useSieveStore.ts';
 import { IngestionWorkerPool, type WorkerIngestMessage, type IngestOptions } from '../workers/worker_pool.ts';
-import type { PersistedNegativeKeyword } from '../workers/protocol.ts';
+import { WorkerExecutionError, type PersistedNegativeKeyword } from '../workers/protocol.ts';
 import { parseCsvTextToRecords } from '../utils/csvParser.ts';
 
 export interface UseFileIngestionOptions {
@@ -33,6 +33,16 @@ export interface UseFileIngestionOptions {
     terminate?: () => Promise<void>;
   };
   onIngestComplete?: (files: File[]) => void;
+}
+
+function formatIngestionError(err: unknown): { code: string; message: string } {
+  const code = err instanceof WorkerExecutionError ? err.code : 'INGESTION_ERROR';
+  const raw = err instanceof Error ? err.message : String(err);
+  const cause = err instanceof Error && 'cause' in err ? (err as { cause?: unknown }).cause : undefined;
+  const causeMsg = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '';
+  const detail = causeMsg && !raw.includes(causeMsg) ? `${raw}: ${causeMsg}` : raw;
+  const message = detail.includes('Click to retry') ? detail : `Worker initialization failed: ${detail}. Click to retry.`;
+  return { code, message };
 }
 
 function isSupportedCsvFile(f: File): boolean {
@@ -104,7 +114,10 @@ export function useFileIngestion({ workerPool, onIngestComplete }: UseFileIngest
       addIngestedFiles(files);
 
       const ownedPool = !workerPool;
-      const pool = workerPool || new IngestionWorkerPool({ concurrency: 2 });
+      const wasmUrl = typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+        ? new URL('/sieve_core_bg.wasm', window.location.origin).href
+        : undefined;
+      const pool = workerPool || new IngestionWorkerPool({ concurrency: 2, wasmUrl });
 
       try {
         const totalFiles = files.length;
@@ -179,10 +192,9 @@ export function useFileIngestion({ workerPool, onIngestComplete }: UseFileIngest
         setIngesting(false, 100);
         onIngestComplete?.(files);
       } catch (err: unknown) {
-        const raw = err instanceof Error ? err.message : String(err);
-        const msg = raw.includes('Click to retry') ? raw : `Worker initialization failed: ${raw}. Click to retry.`;
-        setErrorMessage(msg);
-        setLifecycle({ status: 'FAILURE', sessionId, failedAtStatus: 'STREAMING_CHUNKS', code: 'INGESTION_ERROR', message: msg, recoverable: true });
+        const { code, message } = formatIngestionError(err);
+        setErrorMessage(message);
+        setLifecycle({ status: 'FAILURE', sessionId, failedAtStatus: 'STREAMING_CHUNKS', code, message, recoverable: true });
       } finally {
         if (ownedPool && 'terminate' in pool && typeof pool.terminate === 'function') {
           await pool.terminate().catch(() => {});

@@ -19,14 +19,15 @@ interface IngestOpts {
 }
 const UTF8_DECODER = new TextDecoder();
 
-function loadNodeWasmSource(): Uint8Array | string {
+function resolveDefaultWasmSource(): Uint8Array | string {
   if (typeof process !== 'undefined' && process.versions?.node) {
     const fs = process.getBuiltinModule('node:fs'), path = process.getBuiltinModule('node:path'), url = process.getBuiltinModule('node:url');
     const dir = path.dirname(url.fileURLToPath(import.meta.url));
     const canonical = path.resolve(dir, '../../Public/sieve_core_bg.wasm'), fallback = path.resolve(dir, '../../crates/sieve_core/pkg/sieve_core_bg.wasm');
     return new Uint8Array(fs.readFileSync(fs.existsSync(canonical) ? canonical : fallback));
   }
-  return '/sieve_core_bg.wasm';
+  const origin = typeof globalThis !== 'undefined' ? globalThis.location?.origin : undefined;
+  return origin && origin !== 'null' ? new URL('/sieve_core_bg.wasm', origin).href : '/sieve_core_bg.wasm';
 }
 
 function validateChunkBytes(u8: Uint8Array, isFirst: boolean): void {
@@ -94,11 +95,12 @@ export class SieveWorkerCore {
 
   constructor(workerId: number = 0) { this.workerId = workerId; }
 
-  public async init(wasmBuffer?: ArrayBuffer): Promise<SieveWasmBridge> {
-    if (this.bridge && !wasmBuffer) return this.bridge;
-    if (!wasmBuffer && this.initPromise) return this.initPromise;
-    this.initPromise = SieveWasmBridge.init(wasmBuffer ?? loadNodeWasmSource()).then((b) => (this.bridge = b));
-    return this.initPromise;
+  public async init(wasmSource?: ArrayBuffer | Uint8Array | string): Promise<SieveWasmBridge> {
+    if (this.bridge && !wasmSource) return this.bridge;
+    if (!wasmSource && this.initPromise) return this.initPromise;
+    this.initPromise = SieveWasmBridge.init(wasmSource ?? resolveDefaultWasmSource()).then((b) => (this.bridge = b));
+    try { return await this.initPromise; }
+    catch (err) { this.initPromise = null; throw err; }
   }
 
   public cleanup(sessionId?: string): void {
@@ -122,7 +124,8 @@ export class SieveWorkerCore {
 
   public async handleCommand(cmd: WorkerCommand, emit?: (msg: WorkerResponse) => void): Promise<{ response: WorkerResponse; transferables: Transferable[] }> {
     try {
-      const bridge = await this.init(cmd.type === 'INIT_WASM' ? cmd.wasmBuffer : undefined);
+      const cmdExtra = cmd as WorkerCommand & { wasmUrl?: string };
+      const bridge = await this.init(cmd.type === 'INIT_WASM' ? (cmd.wasmBuffer ?? cmdExtra.wasmUrl) : undefined);
       const sid = cmd.sessionId ? String(cmd.sessionId) : this.activeSessionId, base = { requestId: cmd.requestId, sessionId: cmd.sessionId, workerId: this.workerId };
       switch (cmd.type) {
         case 'INIT_WASM': return this.pack({ ...base, type: 'INIT_WASM_SUCCESS' });
@@ -224,9 +227,13 @@ if (nodeThreads?.parentPort) {
   port.on('message', (cmd: WorkerCommand) => {
     void core.handleCommand(cmd, (p) => port.postMessage(p)).then(({ response, transferables }) => port.postMessage(response, transferables as import('node:worker_threads').TransferListItem[]));
   });
-} else if (typeof self !== 'undefined' && 'postMessage' in self && typeof process === 'undefined') {
+} else if (typeof self !== 'undefined' && 'postMessage' in self) {
   const core = new SieveWorkerCore(0), workerSelf = self as unknown as Worker;
   self.addEventListener('message', (e: MessageEvent<WorkerCommand>) => {
-    void core.handleCommand(e.data, (p) => workerSelf.postMessage(p)).then(({ response, transferables }) => workerSelf.postMessage(response, transferables));
+    void core.handleCommand(e.data, (p) => workerSelf.postMessage(p)).then(({ response, transferables }) => {
+      workerSelf.postMessage(response, transferables);
+    }).catch((err: unknown) => {
+      workerSelf.postMessage({ type: 'TASK_ERROR', requestId: e.data?.requestId ?? '', sessionId: e.data?.sessionId, workerId: 0, error: err instanceof Error ? err.message : String(err), code: 'WORKER_ERROR' });
+    });
   });
 }
