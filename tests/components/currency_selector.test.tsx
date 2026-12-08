@@ -16,7 +16,7 @@ import { render, screen, cleanup, fireEvent, act } from '@testing-library/react'
 
 import { BrandHeader } from '../../src/components/brand/BrandHeader.tsx';
 import { CurrencySelector } from '../../src/components/brand/CurrencySelector.tsx';
-import { SummaryDashboard } from '../../src/components/kpi/SummaryDashboard.tsx';
+import { ExecutiveDashboard } from '../../src/components/dashboard/ExecutiveDashboard.tsx';
 import { ThresholdControls } from '../../src/components/sliders/ThresholdControls.tsx';
 import { KeywordVirtualGrid } from '../../src/components/grid/KeywordVirtualGrid.tsx';
 import { FileDropzone } from '../../src/components/dropzone/FileDropzone.tsx';
@@ -144,7 +144,7 @@ test('Multi-Currency UI: SummaryDashboard & KeywordVirtualGrid update currency d
 
   const { container } = render(
     <div>
-      <SummaryDashboard />
+      <ExecutiveDashboard />
       <div style={{ height: '600px', width: '1000px' }}>
         <KeywordVirtualGrid />
       </div>
@@ -207,7 +207,7 @@ test('Multi-Currency UI: FileDropzone auto-detects currency from CSV when not ma
   const { container } = render(
     <div>
       <FileDropzone workerPool={mockWorkerPool as any} />
-      <SummaryDashboard />
+      <ExecutiveDashboard />
     </div>
   );
 
@@ -253,7 +253,7 @@ test('Multi-Currency UI: Numerical display elements enforce tabular-nums font-mo
   const { container } = render(
     <div>
       <BrandHeader />
-      <SummaryDashboard />
+      <ExecutiveDashboard />
       <ThresholdControls />
     </div>
   );

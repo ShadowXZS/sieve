@@ -17,6 +17,19 @@ export interface InterceptedDispatch {
 type XhrOpenFn = (method: string, url: string | URL, ...rest: unknown[]) => void;
 type SendBeaconFn = (url: string | URL, data?: BodyInit | null) => boolean;
 
+const SIEVE_INTERCEPTED = Symbol.for('sieve.intercepted');
+type InterceptedTarget = { [SIEVE_INTERCEPTED]?: true };
+const hasInterceptedMarker = (target: unknown): boolean =>
+  (typeof target === 'function' || (typeof target === 'object' && target !== null)) &&
+  Boolean((target as InterceptedTarget)[SIEVE_INTERCEPTED]);
+const markIntercepted = <T>(target: T): T => {
+  if (typeof target === 'function' || (typeof target === 'object' && target !== null)) {
+    (target as unknown as InterceptedTarget)[SIEVE_INTERCEPTED] = true;
+  }
+  return target;
+};
+
+const activeMonitorStack: PrivacyMonitor[] = [];
 const SELF_FALLBACK_ORIGIN = 'https://self.sieve.internal';
 
 function resolveSelfOrigin(): string {
@@ -27,28 +40,19 @@ function resolveSelfOrigin(): string {
 export function sanitizeUrlForLog(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl, resolveSelfOrigin());
-    if (parsed.protocol === 'data:') {
-      return `${rawUrl.split(',')[0] || 'data:application/octet-stream'},[REDACTED]`;
-    }
+    if (parsed.protocol === 'data:') return `${rawUrl.split(',')[0] || 'data:application/octet-stream'},[REDACTED]`;
     if (parsed.protocol === 'blob:') {
       const blobOrigin = parsed.origin && parsed.origin !== 'null' ? parsed.origin : 'local';
       return `blob:${blobOrigin}/[LOCAL_BLOB]`;
     }
-    const basePart =
-      parsed.origin.toLowerCase() === SELF_FALLBACK_ORIGIN
-        ? parsed.pathname
-        : `${parsed.origin}${parsed.pathname}`;
+    const basePart = parsed.origin.toLowerCase() === SELF_FALLBACK_ORIGIN ? parsed.pathname : `${parsed.origin}${parsed.pathname}`;
     return String(sanitizeLogData(basePart));
   } catch {
     return String(sanitizeLogData(rawUrl.split('?')[0]?.split('#')[0] || '[INVALID_URL]'));
   }
 }
 
-export function isLocalOrAllowedUrl(
-  rawUrl: string,
-  allowedOrigins: ReadonlySet<string>,
-  allowSelfAndAssetSchemes: boolean = true
-): boolean {
+export function isLocalOrAllowedUrl(rawUrl: string, allowedOrigins: ReadonlySet<string>, allowSelfAndAssetSchemes: boolean = true): boolean {
   const selfOrigin = resolveSelfOrigin();
   try {
     const parsed = new URL(rawUrl, selfOrigin);
@@ -72,12 +76,7 @@ function measureBodyBytes(body?: BodyInit | null): number {
 
 export class PrivacyMonitor {
   private static instance: PrivacyMonitor | null = null;
-
-  private originalFetch: typeof globalThis.fetch | null = null;
-  private originalXhrOpen: XhrOpenFn | null = null;
-  private originalSendBeacon: SendBeaconFn | null = null;
-  private originalWebSocket: typeof WebSocket | null = null;
-
+  private restorers: Array<() => void> = [];
   private dispatches: InterceptedDispatch[] = [];
   private allowedOrigins: Set<string> = new Set();
   private isActive: boolean = false;
@@ -91,6 +90,11 @@ export class PrivacyMonitor {
   public static getInstance(): PrivacyMonitor {
     if (!PrivacyMonitor.instance) PrivacyMonitor.instance = new PrivacyMonitor();
     return PrivacyMonitor.instance;
+  }
+
+  private getDispatchTarget(): PrivacyMonitor {
+    const top = activeMonitorStack[activeMonitorStack.length - 1];
+    return top && top.isActive ? top : this;
   }
 
   public allowEndpoint(endpointUrl: string): void {
@@ -123,6 +127,7 @@ export class PrivacyMonitor {
     if (this.isActive) return;
     this.isActive = true;
     this.outboundBytesTransmitted = 0;
+    activeMonitorStack.push(this);
     this.installFetchInterceptor();
     this.installXhrInterceptor();
     this.installBeaconInterceptor();
@@ -130,96 +135,108 @@ export class PrivacyMonitor {
   }
 
   private installFetchInterceptor(): void {
-    this.originalFetch = globalThis.fetch;
-    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const currentFetch = globalThis.fetch;
+    if (hasInterceptedMarker(currentFetch)) return;
+    const currentWinFetch = typeof window !== 'undefined' && window !== globalThis ? window.fetch : null;
+    const boundOriginalFetch = typeof currentFetch === 'function' ? currentFetch.bind(globalThis) : null;
+    const owner = this;
+    const wrappedFetch = markIntercepted(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const target = owner.getDispatchTarget();
       const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const method =
-        init?.method ||
-        (typeof input === 'object' && 'method' in input && typeof input.method === 'string' ? input.method : 'GET');
-      const isAllowed = isLocalOrAllowedUrl(urlStr, this.allowedOrigins, true);
-      const safeUrl = this.recordDispatch(urlStr, method, !isAllowed, measureBodyBytes(init?.body));
-
+      const method = init?.method || (typeof input === 'object' && 'method' in input && typeof input.method === 'string' ? input.method : 'GET');
+      const isAllowed = isLocalOrAllowedUrl(urlStr, target.allowedOrigins, true);
+      const safeUrl = target.recordDispatch(urlStr, method, !isAllowed, measureBodyBytes(init?.body));
       if (!isAllowed) {
-        throw new Error(
-          `Zero-Telemetry policy blocked external network dispatch to: ${safeUrl}. Sieve runs strictly client-side without external telemetry.`
-        );
+        throw new Error(`Zero-Telemetry policy blocked external network dispatch to: ${safeUrl}. Sieve runs strictly client-side without external telemetry.`);
       }
-      if (this.originalFetch) return await this.originalFetch(input, init);
+      if (boundOriginalFetch) return await boundOriginalFetch(input, init);
       throw new Error('Network unavailable');
-    };
+    });
+    globalThis.fetch = wrappedFetch;
+    if (typeof window !== 'undefined' && window !== globalThis && !hasInterceptedMarker(currentWinFetch)) {
+      window.fetch = wrappedFetch;
+    }
+    this.restorers.push(() => {
+      if (globalThis.fetch === wrappedFetch) globalThis.fetch = currentFetch;
+      if (currentWinFetch && typeof window !== 'undefined' && window !== globalThis && window.fetch === wrappedFetch) {
+        window.fetch = currentWinFetch;
+      }
+    });
   }
 
   private installXhrInterceptor(): void {
     if (typeof globalThis.XMLHttpRequest === 'undefined') return;
-    const xhrProto = (globalThis.XMLHttpRequest as unknown as { prototype: XMLHttpRequest }).prototype;
-    this.originalXhrOpen = (xhrProto as unknown as { open: XhrOpenFn }).open;
-    const monitor = this;
-    (xhrProto as unknown as { open: XhrOpenFn }).open = function (
-      this: XMLHttpRequest,
-      method: string,
-      url: string | URL,
-      ...rest: unknown[]
-    ) {
+    const xhrProto = (globalThis.XMLHttpRequest as unknown as { prototype: XMLHttpRequest }).prototype as unknown as { open: XhrOpenFn };
+    const originalOpen = xhrProto.open;
+    if (hasInterceptedMarker(originalOpen)) return;
+    const owner = this;
+    const wrappedOpen: XhrOpenFn = markIntercepted(function (this: XMLHttpRequest, method: string, url: string | URL, ...rest: unknown[]) {
+      const target = owner.getDispatchTarget();
       const urlStr = url.toString();
-      if (!isLocalOrAllowedUrl(urlStr, monitor.allowedOrigins, true)) {
-        const safeUrl = monitor.recordDispatch(urlStr, method || 'GET', true);
+      if (!isLocalOrAllowedUrl(urlStr, target.allowedOrigins, true)) {
+        const safeUrl = target.recordDispatch(urlStr, method || 'GET', true);
         throw new Error(`Zero-Telemetry policy blocked XMLHttpRequest to: ${safeUrl}. Outbound egress disallowed.`);
       }
-      return monitor.originalXhrOpen?.apply(this, [method, url, ...rest]);
-    };
+      return originalOpen?.apply(this, [method, url, ...rest]);
+    });
+    xhrProto.open = wrappedOpen;
+    this.restorers.push(() => {
+      if (xhrProto.open === wrappedOpen) xhrProto.open = originalOpen;
+    });
   }
 
   private installBeaconInterceptor(): void {
     if (typeof globalThis.navigator === 'undefined' || typeof globalThis.navigator.sendBeacon !== 'function') return;
-    this.originalSendBeacon = globalThis.navigator.sendBeacon;
-    const monitor = this;
-    globalThis.navigator.sendBeacon = function (url: string | URL, data?: BodyInit | null): boolean {
+    const currentBeacon = globalThis.navigator.sendBeacon;
+    if (hasInterceptedMarker(currentBeacon)) return;
+    const boundBeacon = currentBeacon.bind(globalThis.navigator);
+    const owner = this;
+    const wrappedBeacon: SendBeaconFn = markIntercepted((url: string | URL, data?: BodyInit | null): boolean => {
+      const target = owner.getDispatchTarget();
       const urlStr = url.toString();
-      if (!isLocalOrAllowedUrl(urlStr, monitor.allowedOrigins, true)) {
-        monitor.recordDispatch(urlStr, 'POST', true, measureBodyBytes(data));
+      if (!isLocalOrAllowedUrl(urlStr, target.allowedOrigins, true)) {
+        target.recordDispatch(urlStr, 'POST', true, measureBodyBytes(data));
         return false;
       }
-      return monitor.originalSendBeacon ? monitor.originalSendBeacon.call(this, url, data) : false;
-    };
+      return boundBeacon(url, data);
+    });
+    globalThis.navigator.sendBeacon = wrappedBeacon;
+    this.restorers.push(() => {
+      if (typeof globalThis.navigator !== 'undefined' && globalThis.navigator.sendBeacon === wrappedBeacon) {
+        globalThis.navigator.sendBeacon = currentBeacon;
+      }
+    });
   }
 
   private installWebSocketInterceptor(): void {
     if (typeof globalThis.WebSocket === 'undefined') return;
-    this.originalWebSocket = globalThis.WebSocket;
-    const monitor = this;
-    const InterceptedWs = function (url: string | URL, protocols?: string | string[]) {
+    const originalWs = globalThis.WebSocket;
+    if (hasInterceptedMarker(originalWs)) return;
+    const owner = this;
+    const InterceptedWs = markIntercepted(function (url: string | URL, protocols?: string | string[]) {
+      const target = owner.getDispatchTarget();
       const urlStr = url.toString();
-      if (!isLocalOrAllowedUrl(urlStr, monitor.allowedOrigins, false)) {
-        const safeUrl = monitor.recordDispatch(urlStr, 'WS', true);
+      if (!isLocalOrAllowedUrl(urlStr, target.allowedOrigins, false)) {
+        const safeUrl = target.recordDispatch(urlStr, 'WS', true);
         throw new Error(`Zero-Telemetry policy blocked WebSocket connection to: ${safeUrl}.`);
       }
-      const Original = monitor.originalWebSocket!;
-      return protocols !== undefined ? new Original(url, protocols) : new Original(url);
-    };
+      return protocols !== undefined ? new originalWs(url, protocols) : new originalWs(url);
+    });
     Object.assign(InterceptedWs, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
     (globalThis as unknown as { WebSocket: unknown }).WebSocket = InterceptedWs;
+    this.restorers.push(() => {
+      if ((globalThis as unknown as { WebSocket: unknown }).WebSocket === InterceptedWs) {
+        globalThis.WebSocket = originalWs;
+      }
+    });
   }
 
   public stop(): void {
     if (!this.isActive) return;
     this.isActive = false;
-    if (this.originalFetch) {
-      globalThis.fetch = this.originalFetch;
-      this.originalFetch = null;
-    }
-    if (this.originalXhrOpen && typeof globalThis.XMLHttpRequest !== 'undefined') {
-      const xhrProto = (globalThis.XMLHttpRequest as unknown as { prototype: XMLHttpRequest }).prototype;
-      (xhrProto as unknown as { open: XhrOpenFn }).open = this.originalXhrOpen;
-      this.originalXhrOpen = null;
-    }
-    if (this.originalSendBeacon && typeof globalThis.navigator !== 'undefined') {
-      globalThis.navigator.sendBeacon = this.originalSendBeacon;
-      this.originalSendBeacon = null;
-    }
-    if (this.originalWebSocket && typeof globalThis.WebSocket !== 'undefined') {
-      globalThis.WebSocket = this.originalWebSocket;
-      this.originalWebSocket = null;
-    }
+    const idx = activeMonitorStack.lastIndexOf(this);
+    if (idx >= 0) activeMonitorStack.splice(idx, 1);
+    while (this.restorers.length > 0) this.restorers.pop()!();
   }
 
   public getDispatches(): InterceptedDispatch[] { return this.dispatches.map((d) => ({ ...d })); }

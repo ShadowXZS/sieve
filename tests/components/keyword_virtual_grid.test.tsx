@@ -24,6 +24,7 @@ import { useSieveStore } from '../../src/state/useSieveStore.ts';
 import { ThresholdControls } from '../../src/components/sliders/ThresholdControls.tsx';
 import { KeywordVirtualGrid } from '../../src/components/grid/KeywordVirtualGrid.tsx';
 import { CollisionBadge } from '../../src/components/badges/CollisionBadge.tsx';
+import { ExportDefModal } from '../../src/components/export/ExportDefModal.tsx';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
 
 // Setup Mock Viewport for Virtualizer in headless Happy-DOM
@@ -404,4 +405,73 @@ test('KeywordVirtualGrid: ExportModal and ReportConfigModal mount from action tr
     fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
   });
   assert.strictEqual(screen.queryByRole('dialog'), null, 'PDF modal closes on Escape');
+});
+
+test('ExportDefModal: Applies ConversionShieldEngine [exact] locking and validatePlatformConstraints warnings', async () => {
+  cleanup();
+  useSieveStore.getState().reset();
+
+  const longTerm = 'extremely long negative keyword rule designed to exceed eighty characters limit for platform validation test';
+  const safeConverting: PersistedNegativeKeyword = {
+    sha256Hash: 'safe_conv_1',
+    keyword: 'cheap running shoes online',
+    matchType: 'exact',
+    formattedRule: '[cheap running shoes online]',
+    platform: 1,
+    confidenceScore: 0.95,
+    marginalWaste: 0,
+    cost: 40,
+    clicks: 20,
+    conversions: 4,
+    hasCollision: false,
+    createdAt: Date.now(),
+  };
+  const collidingBroad: PersistedNegativeKeyword = {
+    sha256Hash: 'broad_coll_1',
+    keyword: 'running shoes',
+    matchType: 'broad',
+    formattedRule: 'running shoes',
+    platform: 1,
+    confidenceScore: 0.95,
+    marginalWaste: 120,
+    cost: 120,
+    clicks: 30,
+    conversions: 0,
+    hasCollision: false,
+    createdAt: Date.now(),
+  };
+  const overLimitRule: PersistedNegativeKeyword = {
+    sha256Hash: 'long_1',
+    keyword: longTerm,
+    matchType: 'phrase',
+    formattedRule: `"${longTerm}"`,
+    platform: 1,
+    confidenceScore: 0.92,
+    marginalWaste: 80,
+    cost: 80,
+    clicks: 15,
+    conversions: 0,
+    hasCollision: false,
+    createdAt: Date.now(),
+  };
+
+  render(
+    <ExportDefModal
+      isOpen={true}
+      onClose={() => {}}
+      keywords={[collidingBroad, safeConverting, overLimitRule]}
+      safeListKeywords={[safeConverting]}
+    />
+  );
+
+  const shieldBadge = screen.getByTestId('collision-shield-badge');
+  assert.ok(shieldBadge.textContent?.includes('1 [exact]-locked'));
+  assert.ok(shieldBadge.textContent?.includes('1 safe-list suppressed'));
+  assert.ok(shieldBadge.textContent?.includes('0 converting queries blocked'));
+
+  const lenBadge = screen.getByTestId('constraint-badge-length');
+  assert.ok(lenBadge.textContent?.includes('LENGTH_EXCEEDED'));
+
+  // Broad colliding rule must be escalated to [running shoes] Exact in TSV preview
+  assert.ok(screen.getByText(/\[running shoes\]\s+Exact/));
 });

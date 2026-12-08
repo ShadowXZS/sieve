@@ -18,7 +18,7 @@ import { render, screen, fireEvent, act, cleanup, waitFor } from '@testing-libra
 
 import { App } from '../../src/App.tsx';
 import { FileDropzone } from '../../src/components/dropzone/FileDropzone.tsx';
-import { SummaryDashboard } from '../../src/components/kpi/SummaryDashboard.tsx';
+import { ExecutiveDashboard } from '../../src/components/dashboard/ExecutiveDashboard.tsx';
 import { useSieveStore } from '../../src/state/useSieveStore.ts';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
 
@@ -201,7 +201,7 @@ describe('FileDropzone & CSV Ingestion Flow', () => {
     const { container } = render(
       <div>
         <FileDropzone workerPool={mockWorkerPool as any} />
-        <SummaryDashboard />
+        <ExecutiveDashboard />
       </div>
     );
 

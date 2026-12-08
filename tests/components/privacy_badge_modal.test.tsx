@@ -15,7 +15,7 @@ import React from 'react';
 import { render, screen, cleanup, fireEvent, act } from '@testing-library/react';
 
 import { BrandHeader } from '../../src/components/brand/BrandHeader.tsx';
-import { ExportModal } from '../../src/components/export/ExportModal.tsx';
+import { ExportDefModal } from '../../src/components/export/ExportDefModal.tsx';
 import { ReportConfigModal } from '../../src/components/reports/ReportConfigModal.tsx';
 import { PrivacyBadgeModal } from '../../src/components/privacy/PrivacyBadgeModal.tsx';
 import { AuditOnePager } from '../../src/reports/pdf/AuditOnePager.tsx';
@@ -98,11 +98,11 @@ describe('Privacy Attestation & Release Hardening UI', () => {
     assert.strictEqual(modalOpened, true, 'Clicking badge must trigger modal callback');
   });
 
-  test('ExportModal: Renders PII Scrubber toggle, active by default, and redacts terms in preview payload', () => {
+  test('ExportDefModal: Renders PII Scrubber toggle, active by default, and redacts terms in preview payload', () => {
     cleanup();
 
     render(
-      <ExportModal
+      <ExportDefModal
         isOpen={true}
         onClose={() => {}}
         keywords={SAMPLE_KEYWORDS_WITH_PII}
@@ -198,6 +198,30 @@ describe('Privacy Attestation & Release Hardening UI', () => {
     // Test download button presence
     const downloadBtn = screen.getByTestId('download-attestation-btn');
     assert.ok(downloadBtn);
+
+    // Verify inline .sievevault validation without window.prompt/alert
+    const saveVaultBtn = screen.getByTestId('save-vault-btn');
+    await act(async () => {
+      fireEvent.click(saveVaultBtn);
+    });
+    const statusBanner = screen.getByTestId('vault-status-banner');
+    assert.ok(statusBanner.textContent?.includes('at least 8 characters'));
+
+    // Verify Escape dismisses modal
+    let closed = false;
+    cleanup();
+    render(
+      <PrivacyBadgeModal
+        isOpen={true}
+        onClose={() => { closed = true; }}
+        sessionAuditHash={attestation.sessionHash}
+        attestation={attestation}
+      />
+    );
+    await act(async () => {
+      fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+    });
+    assert.strictEqual(closed, true, 'Escape key must dismiss PrivacyBadgeModal');
   });
 
   test('AuditOnePager: Redacts PII in top exclusions table when redactPii is true', () => {

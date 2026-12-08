@@ -8,7 +8,7 @@
  *    during analytical execution and workflow export.
  * 3. Cryptographic Air-Gap Attestation: Generates and cryptographically verifies a valid
  *    SHA-256 attestation digest proving 100% local client-side execution integrity.
- * 4. PrivacyModal Component: Renders cryptographic audit proof, air-gap guarantee,
+ * 4. PrivacyBadgeModal Component: Renders cryptographic audit proof, zero-leak guarantee,
  *    and local attestation verification in the UI.
  */
 
@@ -36,7 +36,7 @@ import {
   generateZeroLeakAttestation,
   verifyZeroLeakAttestation,
 } from '../../src/crypto/privacy_monitor.ts';
-import { PrivacyModal } from '../../src/components/privacy/PrivacyModal.tsx';
+import { PrivacyBadgeModal } from '../../src/components/privacy/PrivacyBadgeModal.tsx';
 
 describe('Phase 14: Release Hardening & Air-Gap Privacy Attestation (E2E)', () => {
   // -------------------------------------------------------------------------
@@ -181,37 +181,39 @@ describe('Phase 14: Release Hardening & Air-Gap Privacy Attestation (E2E)', () =
   });
 
   // -------------------------------------------------------------------------
-  // 4. PrivacyModal Component UI
+  // 4. PrivacyBadgeModal Component UI (Canonical)
   // -------------------------------------------------------------------------
-  test('PrivacyModal: Renders cryptographic proof, air-gap guarantee, and verifies in UI', async () => {
+  test('PrivacyBadgeModal: Renders cryptographic proof, air-gap guarantee, and verifies in UI without hanging', async () => {
     cleanup();
 
-    const attestation = await generateAirGapAttestation({
+    const monitor = PrivacyMonitor.getInstance();
+    monitor.start();
+    const attestation = await generateZeroLeakAttestation({
       sessionId: 'session_modal_test',
-      recordsCount: 50000,
-      piiRedactionsCount: 12,
+      datasetRecordCount: 50000,
+      piiTokensRedacted: 12,
     });
 
     render(
-      React.createElement(PrivacyModal, {
+      React.createElement(PrivacyBadgeModal, {
         isOpen: true,
         onClose: () => {},
-        attestation: attestation,
+        sessionAuditHash: attestation.sessionHash,
+        telemetryBlockedCount: monitor.getBlockedCount(),
+        attestation,
       })
     );
 
-    // Verify modal elements
-    assert.ok(screen.getByText(/Air-Gap Cryptographic Attestation/i));
-    assert.ok(screen.getByText(/0 Bytes Outbound/i));
-    assert.ok(screen.getByText(new RegExp(attestation.sha256Digest.slice(0, 16))));
+    assert.ok(screen.getByText(/Zero-Leak Attestation Certificate/i));
+    assert.ok(screen.getByText(/0 Bytes Egress/i));
+    assert.ok(screen.getByText(new RegExp(attestation.sessionHash.slice(0, 16))));
 
-    // Test verify button in UI
-    const verifyBtn = screen.getByRole('button', { name: /verify attestation/i });
+    const verifyBtn = screen.getByTestId('verify-attestation-btn');
     await act(async () => {
       fireEvent.click(verifyBtn);
     });
 
-    assert.ok(await screen.findByText(/Attestation Verified: Authentic 0-Byte Air-Gap/i));
+    assert.ok(await screen.findByText(/Cryptographically Verified: 0 Bytes Egressed/i));
   });
 
   // -------------------------------------------------------------------------

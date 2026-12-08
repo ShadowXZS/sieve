@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { useSieveStore } from '../../src/state/useSieveStore.ts';
-import { SieveWorkerPool } from '../../src/workers/pool.ts';
+import { SieveWorkerPool } from '../../src/workers/worker_pool.ts';
 import { SieveWasmBridge, PlatformSchema as BridgeSchema, CurrencySymbol } from '../../src/sieve.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

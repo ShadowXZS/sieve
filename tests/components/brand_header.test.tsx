@@ -16,7 +16,7 @@ import { BrandHeader } from '../../src/components/brand/BrandHeader.tsx';
 import { SieveLogo } from '../../src/components/brand/SieveLogo.tsx';
 import { App } from '../../src/App.tsx';
 import { WorkerProcessingHUD } from '../../src/components/hud/WorkerProcessingHUD.tsx';
-import { ExportModal } from '../../src/components/export/ExportModal.tsx';
+import { ExportDefModal } from '../../src/components/export/ExportDefModal.tsx';
 import { ReportConfigModal } from '../../src/components/reports/ReportConfigModal.tsx';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
 
@@ -158,13 +158,13 @@ test('Brand Integration: Modal dialog headers embed /sieve.svg vector brand asse
     },
   ];
 
-  // 1. ExportModal header brand integration
+  // 1. ExportDefModal header brand integration
   const { container: exportContainer, unmount: unmountExport } = render(
-    <ExportModal isOpen={true} onClose={() => {}} keywords={mockKeywords} />
+    <ExportDefModal isOpen={true} onClose={() => {}} keywords={mockKeywords} />
   );
   const exportLogo = (exportContainer.querySelector('[data-testid="export-modal-logo"]') ||
     document.body.querySelector('[data-testid="export-modal-logo"]')) as HTMLImageElement;
-  assert.ok(exportLogo, 'ExportModal header must feature /sieve.svg brand asset');
+  assert.ok(exportLogo, 'ExportDefModal header must feature /sieve.svg brand asset');
   assert.strictEqual(exportLogo.getAttribute('src'), '/sieve.svg');
   unmountExport();
 

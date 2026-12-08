@@ -7,7 +7,7 @@ import React, { useCallback, useRef, useState, useEffect } from 'react';
 import { Sliders, Percent, Target, MousePointerClick } from 'lucide-react';
 import { useSieveStore, type SieveThresholds } from '../../state/useSieveStore.ts';
 import { formatCurrency } from '../../utils/currency.ts';
-import type { SieveWorkerPool } from '../../workers/pool.ts';
+import type { SieveWorkerPool } from '../../workers/worker_pool.ts';
 
 export interface ThresholdControlsProps {
   workerPool?: SieveWorkerPool;

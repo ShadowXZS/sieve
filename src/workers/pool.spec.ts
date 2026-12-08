@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SieveWorkerPool } from './pool.ts';
+import { SieveWorkerPool } from './worker_pool.ts';
 import type { WorkerCommand } from './protocol.ts';
 
 const sampleCsv = [

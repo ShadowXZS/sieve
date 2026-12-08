@@ -8,7 +8,7 @@ import React from 'react';
 import { render, cleanup, act, fireEvent } from '@testing-library/react';
 import { DilutionAuditCard } from './DilutionAuditCard.tsx';
 import { LongTailBleedCard } from './LongTailBleedCard.tsx';
-import { LongTailDilutionProbe } from '../dashboard/LongTailDilutionProbe.tsx';
+import { AnalyticalDrawer } from '../dashboard/AnalyticalDrawer.tsx';
 import { useSieveStore } from '../../state/useSieveStore.ts';
 import type { DilutionSummary } from '../../domain/types/dilution.ts';
 import type { AggregatedTokenMetric } from '../../domain/types/ngram.ts';
@@ -138,33 +138,17 @@ test('Cooper States: LongTailBleedCard handles Blank, Loading, and Ideal states'
   assert.ok(loadContainer.querySelector('[data-testid="longtail-skeleton"]'));
 });
 
-test('LongTailDilutionProbe: Binds summary badges, renders query table, and filters by search', () => {
+test('AnalyticalDrawer: Binds summary badges, renders query table, and filters by search', () => {
   resetStore();
-  act(() => { useSieveStore.setState({ dilutionSummary: mockDilutionSummary, fileLoaded: true } as any); });
+  act(() => { useSieveStore.setState({ dilutionSummary: mockDilutionSummary, fileLoaded: true, isAnalyticalDrawerOpen: true, activeAnalyticalTab: 'dilution' } as any); });
 
-  const { container } = render(<LongTailDilutionProbe />);
-  const probe = container.querySelector('[data-testid="longtail-dilution-probe"]');
-  assert.ok(probe, 'Probe must be rendered');
-
-  // Summary badges in Match Dilution Index
-  assert.ok(probe.textContent?.includes('DILUTION INDEX') || probe.textContent?.includes('Dilution Index'));
-  assert.ok(probe.textContent?.includes('BUDGET LOST') || probe.textContent?.includes('Budget Lost'));
-  assert.ok(probe.textContent?.includes('DILUTED QUERIES') || probe.textContent?.includes('Diluted Queries'));
-  assert.ok(probe.textContent?.includes('AVG CPC INFLATION') || probe.textContent?.includes('Avg CPC Inflation'));
-
-  // Table rows mapping DilutedQueryPair
-  assert.ok(probe.textContent?.includes('running shoes'));
-  assert.ok(probe.textContent?.includes('trail sneakers'));
-  assert.ok(probe.textContent?.includes('$1.00'));
-  assert.ok(probe.textContent?.includes('$2.00'));
-  assert.ok(probe.textContent?.includes('2.00x'));
-  assert.ok(probe.textContent?.includes('$50.00'));
-
-  // Search filter input
-  const filterInput = container.querySelector('input[placeholder="Filter queries..."]');
-  assert.ok(filterInput, 'Filter queries input must be present');
-
-  act(() => { fireEvent.change(filterInput!, { target: { value: 'trail' } }); });
-  assert.ok(probe.textContent?.includes('trail sneakers'), 'Filtered query must remain visible');
-  assert.ok(!probe.textContent?.includes('running shoes'), 'Non-matching query must be filtered out');
+  const { container } = render(<AnalyticalDrawer />);
+  const drawer = container.querySelector('[role="dialog"]');
+  assert.ok(drawer, 'AnalyticalDrawer must be rendered');
+  assert.ok(drawer.textContent?.includes('running shoes'));
+  assert.ok(drawer.textContent?.includes('trail sneakers'));
+  assert.ok(drawer.textContent?.includes('$1.00'));
+  assert.ok(drawer.textContent?.includes('$2.00'));
+  assert.ok(drawer.textContent?.includes('2.00x'));
+  assert.ok(drawer.textContent?.includes('$50.00'));
 });

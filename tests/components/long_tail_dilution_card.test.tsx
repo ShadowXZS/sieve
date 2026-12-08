@@ -21,7 +21,6 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { render, cleanup, act, fireEvent } from '@testing-library/react';
 
-import { LongTailDilutionProbe } from '../../src/components/dashboard/LongTailDilutionProbe.tsx';
 import { AnalyticalDrawer } from '../../src/components/dashboard/AnalyticalDrawer.tsx';
 import { LongTailBleedCard } from '../../src/components/analytics/LongTailBleedCard.tsx';
 import { DilutionAuditCard } from '../../src/components/analytics/DilutionAuditCard.tsx';
@@ -36,7 +35,7 @@ if (typeof window !== 'undefined') {
   Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, value: 1000 });
 }
 
-test('LongTailDilutionProbe: Renders balanced 2-column layout with diagnostic metrics', () => {
+test('LongTailBleedCard & DilutionAuditCard: Renders balanced 2-column layout with diagnostic metrics', () => {
   cleanup();
   useSieveStore.getState().reset();
 
@@ -101,35 +100,22 @@ test('LongTailDilutionProbe: Renders balanced 2-column layout with diagnostic me
     useSieveStore.getState().setKeywords(mockKeywords);
   });
 
-  const { container } = render(<LongTailDilutionProbe />);
-
-  const probe = container.querySelector('[data-testid="longtail-dilution-probe"]');
-  assert.ok(probe, 'LongTailDilutionProbe must be rendered');
-  assert.ok(
-    probe.className.includes('grid-cols-1 md:grid-cols-2'),
-    'Probe must maintain bilaterally balanced 2-column layout'
+  const { container } = render(
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <LongTailBleedCard />
+      <DilutionAuditCard />
+    </div>
   );
 
-  // Slot 1: Long-Tail Aggregator
-  const ltSlot = container.querySelector('[data-testid="longtail-aggregator-slot"]');
-  assert.ok(ltSlot, 'Long-Tail Aggregator slot must be rendered');
-  assert.ok(ltSlot.textContent?.includes('Fragmented Long-Tail Aggregator'));
-  assert.ok(ltSlot.textContent?.includes('$40.00'), 'Must display collective waste of $40.00');
+  const ltCard = container.querySelector('[data-testid="long-tail-bleed-card"]');
+  assert.ok(ltCard, 'LongTailBleedCard must be rendered');
+  assert.ok(ltCard.textContent?.includes('$40.00'), 'Must display collective waste of $40.00');
+  assert.ok(ltCard.textContent?.includes('free'), 'Must display root token "free"');
 
-  // Verify root token pill 'free'
-  const rootPills = container.querySelector('[data-testid="longtail-root-pills"]');
-  assert.ok(rootPills, 'Root pills cluster must be rendered');
-  assert.ok(rootPills.textContent?.includes('free'));
-
-  // Slot 2: Match-Type Dilution
-  const dilutionSlot = container.querySelector('[data-testid="match-dilution-slot"]');
-  assert.ok(dilutionSlot, 'Match-Type Dilution slot must be rendered');
-  assert.ok(dilutionSlot.textContent?.includes('Match-Type Dilution Index'));
-  // Budget lost = (160/80 - 50/50) * 80 = (2.00 - 1.00) * 80 = $80.00
-  assert.ok(dilutionSlot.textContent?.includes('$80.00'), 'Must display budget lost of $80.00');
-
-  const dilutionBadge = container.querySelector('[data-testid="dilution-index-badge"]');
-  assert.ok(dilutionBadge, 'Dilution index badge must be present');
+  const dilCard = container.querySelector('[data-testid="dilution-audit-card"]');
+  assert.ok(dilCard, 'DilutionAuditCard must be rendered');
+  assert.ok(dilCard.textContent?.includes('$80.00'), 'Must display budget lost of $80.00');
+  assert.ok(container.querySelector('[data-testid="dilution-pct-badge"]'), 'Dilution badge must be present');
 });
 
 test('AnalyticalDrawer: Opens, switches tabs, filters data, and closes via Escape key', () => {

@@ -33,7 +33,7 @@ import {
 import { DuckDbAdapter, DuckDbExecutionError } from '../../src/analytics/duckdb_adapter.ts';
 import { config } from '../../src/config/env.ts';
 import { PowerQueryDrawer } from '../../src/components/analytics/PowerQueryDrawer.tsx';
-import { SieveWorkerPool } from '../../src/workers/pool.ts';
+import { SieveWorkerPool } from '../../src/workers/worker_pool.ts';
 
 test('1. DuckDB-Wasm initializes cleanly and runs analytical SQL queries in < 25ms', async () => {
   const db = await initDuckDB();

@@ -8,7 +8,7 @@ import type {
   WorkerCommand,
   WorkerResponse,
 } from '../../src/workers/protocol.ts';
-import { SieveWorkerPool } from '../../src/workers/pool.ts';
+import { SieveWorkerPool } from '../../src/workers/worker_pool.ts';
 
 test('Worker Protocol & Transferable ArrayBuffer Integrity: Buffer detachment post-dispatch', async () => {
   // 1. Create a 4MB binary payload simulating a search query report chunk

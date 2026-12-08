@@ -25,6 +25,7 @@ import { App } from '../../src/App.tsx';
 import { BrandHeader } from '../../src/components/brand/BrandHeader.tsx';
 import { ReportConfigModal } from '../../src/components/reports/ReportConfigModal.tsx';
 import { ExportDefModal } from '../../src/components/export/ExportDefModal.tsx';
+import { ErrorBoundary } from '../../src/components/feedback/ErrorBoundary.tsx';
 import { ThresholdControls } from '../../src/components/sliders/ThresholdControls.tsx';
 import { AuditOnePager } from '../../src/reports/pdf/AuditOnePager.tsx';
 import { executivePdfStyles } from '../../src/reports/pdf/styles.ts';
@@ -302,5 +303,38 @@ describe('Application Flow & Gated Workbench Suite', () => {
       'function',
       'duckdb module must export executeDuckDBSQLWithTimeout(query, timeoutMs)'
     );
+  });
+
+  test('10. Root ErrorBoundary: Renders recovery fallback on render error and clears workspace on reset', async () => {
+    cleanup();
+    useSieveStore.getState().reset();
+    let shouldThrow = true;
+    const Bomb: React.FC = () => {
+      if (shouldThrow) throw new Error('Simulated render crash');
+      return <div data-testid="recovered-child">Recovered</div>;
+    };
+
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      render(
+        <ErrorBoundary>
+          <Bomb />
+        </ErrorBoundary>
+      );
+      const fallback = screen.getByTestId('error-boundary-fallback');
+      assert.ok(fallback, 'ErrorBoundary must render recovery fallback');
+      assert.ok(fallback.textContent?.includes('Simulated render crash'));
+
+      shouldThrow = false;
+      const resetBtn = screen.getByTestId('error-boundary-reset');
+      await act(async () => {
+        fireEvent.click(resetBtn);
+      });
+
+      assert.ok(screen.getByTestId('recovered-child'), 'ErrorBoundary reset must remount children cleanly');
+    } finally {
+      console.error = origErr;
+    }
   });
 });

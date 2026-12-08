@@ -6,7 +6,7 @@
 import React, { useState, useEffect, useCallback, useId } from 'react';
 import { X, Terminal, Play, RotateCcw, Copy, Check, ShieldCheck, Database, Download, AlertTriangle, Clock, Layers, GitBranch, PlusCircle } from 'lucide-react';
 import { useSieveStore } from '../../state/useSieveStore.ts';
-import type { SieveWorkerPool } from '../../workers/pool.ts';
+import type { SieveWorkerPool } from '../../workers/worker_pool.ts';
 import type { PersistedNegativeKeyword } from '../../workers/protocol.ts';
 import { copyToClipboard } from '../../formatters/clipboard.ts';
 import { DuckDbAdapter, duckDbAdapter } from '../../analytics/duckdb_adapter.ts';

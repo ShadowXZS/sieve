@@ -10,7 +10,7 @@ import React from 'react';
 import { Cpu, Zap, Database, Activity, CheckCircle2, RotateCcw } from 'lucide-react';
 import { SieveLogo } from '../brand/SieveLogo.tsx';
 import { useSieveStore } from '../../state/useSieveStore.ts';
-import type { SieveWorkerPool } from '../../workers/pool.ts';
+import type { SieveWorkerPool } from '../../workers/worker_pool.ts';
 
 export interface WorkerProcessingHUDProps {
   workerPool?: SieveWorkerPool;
