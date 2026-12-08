@@ -11,7 +11,7 @@ export default defineConfig({
     format: "es",
   },
   plugins: [tailwindcss(), react()],
-  publicDir: "Public",
+  publicDir: "public",
   resolve: {
     alias: {
       "@duckdb/duckdb-wasm/blocking": path.resolve(

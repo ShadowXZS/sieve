@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { SieveWasmBridge, SieveWasmError, PlatformSchema, CurrencySymbol } from "../src/sieve.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const canonicalWasmPath = path.resolve(__dirname, "../Public/sieve_core_bg.wasm");
+const canonicalWasmPath = path.resolve(__dirname, "../public/sieve_core_bg.wasm");
 const pkgWasmPath = path.resolve(__dirname, "../crates/sieve_core/pkg/sieve_core_bg.wasm");
 
 async function readWasmBuffer() {

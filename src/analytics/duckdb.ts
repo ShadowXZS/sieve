@@ -111,7 +111,7 @@ export async function initDuckDB(): Promise<DuckDBConnection> {
       if (typeof process !== 'undefined' && process.versions?.node) {
         const path = await import(/* @vite-ignore */ 'node:path');
         const { fileURLToPath } = await import(/* @vite-ignore */ 'node:url');
-        const wasmPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../Public/duckdb-eh.wasm');
+        const wasmPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../public/duckdb-eh.wasm');
         bundle = { mvp: { mainModule: wasmPath, mainWorker: '' }, eh: { mainModule: wasmPath, mainWorker: '' } };
         runtime = mod.NODE_RUNTIME ?? mod.DEFAULT_RUNTIME;
       } else {

@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "pnpm run build:wasm && tsc --noEmit && vite build",
     "preview": "vite preview",
-    "build:wasm": "wasm-pack build --target web crates/sieve_core -- --offline && cp crates/sieve_core/pkg/sieve_core_bg.wasm Public/sieve_core_bg.wasm",
+    "build:wasm": "wasm-pack build --target web crates/sieve_core -- --offline && cp crates/sieve_core/pkg/sieve_core_bg.wasm public/sieve_core_bg.wasm",
     "test:rs": "cargo test --offline -p sieve_core",
     "test:wasm": "node --import tsx --test tests/wasm_bridge.test.mjs tests/wasm/*.test.ts",
     "test:unit": "node --import tsx --import ./tests/setup.ts --test tests/unit/*.test.ts",
