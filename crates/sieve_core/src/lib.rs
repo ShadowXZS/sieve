@@ -23,11 +23,16 @@ use csv_core::{Reader, ReaderBuilder, ReadRecordResult};
 use std::alloc::{alloc as sys_alloc, dealloc as sys_dealloc};
 use wasm_bindgen::prelude::*;
 
+pub use engine::aggregator::{
+    AccountBaseline, AuditSnapshot, BidThrottlingDiagnostic, NegativeExclusionAuditItem,
+};
 pub use engine::{
     FragmentedLongTailAggregator, LongTailRootAggregate, MetricAggregate, NGramAggregator,
     RadixTrie, SieveEngine, StreamingChunkFeeder,
 };
-pub use guard::collision::{CollisionEvaluation, NegativeMatchMode};
+pub use guard::collision::{
+    CollisionEvaluation, EvaluatedNegativeCandidate, NegativeCandidate, NegativeMatchMode,
+};
 pub use guard::{CollisionGuard, MatchTypeDilutionGuard, SafeListIndex};
 pub use linguistics::{cluster_tokens, damerau_levenshtein, export_clusters_json, phonetic_code};
 pub use matrix::evaluate_combinatorial_variations;
@@ -36,7 +41,9 @@ pub use schema::{
     detect_currency, detect_platform_schema, parse_localized_number, CurrencySymbol,
     PlatformSchema, SchemaMapping,
 };
-pub use stats::cpa_drag::{calculate_cpa_drag_micros, calculate_reallocation_yield};
+pub use stats::cpa_drag::{
+    calculate_cpa_drag_micros, calculate_projected_cpa_micros, calculate_reallocation_yield,
+};
 pub use stats::elasticity::{
     calculate_cpc_elasticity_micros, calculate_median_micros, CpcElasticityMicrosResult,
 };
@@ -256,6 +263,67 @@ pub extern "C" fn engine_get_unique_query_count(ptr: *const SieveEngine) -> usiz
         Some(e) => e.unique_query_count(),
         None => 0,
     }
+}
+
+#[no_mangle]
+#[wasm_bindgen]
+pub extern "C" fn engine_get_account_baseline(
+    ptr: *const SieveEngine,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    let engine = match unsafe { ptr.as_ref() } {
+        Some(e) => e,
+        None => return 0,
+    };
+    if out_ptr.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_cap) };
+    engine.export_account_baseline_json(out)
+}
+
+#[no_mangle]
+#[wasm_bindgen]
+pub extern "C" fn engine_get_account_baseline_micros(
+    ptr: *const SieveEngine,
+    out_ptr: *mut i64,
+) -> i32 {
+    let engine = match unsafe { ptr.as_ref() } {
+        Some(e) => e,
+        None => return -1,
+    };
+    if out_ptr.is_null() {
+        return -1;
+    }
+    let mut baseline = [0i64; 3];
+    engine.write_account_baseline_micros(&mut baseline);
+    unsafe {
+        for (i, &val) in baseline.iter().enumerate() {
+            *out_ptr.add(i) = val;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+#[wasm_bindgen]
+pub extern "C" fn engine_get_audit_snapshot(
+    ptr: *const SieveEngine,
+    target_cpa_micros: i64,
+    min_clicks: u64,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    let engine = match unsafe { ptr.as_ref() } {
+        Some(e) => e,
+        None => return 0,
+    };
+    if out_ptr.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_cap) };
+    engine.export_audit_snapshot_json(target_cpa_micros, min_clicks, out)
 }
 
 #[no_mangle]

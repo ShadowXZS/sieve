@@ -178,4 +178,51 @@ describe('PDF Typography & Responsive Container Layout Specification', () => {
     })).map(getNodeText).join(' ');
     assert.strictEqual((tableText.match(/\[/g) || []).length, (tableText.match(/\]/g) || []).length, 'Truncated [exact] terms must keep balanced square brackets');
   });
+
+  test('Issue 6 -> Compiled PDF preserves explicit "/" division operator, lowercase "γ = 0.75", and "Δ" glyphs in pdftotext', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const realloc = calculateReallocationModel({
+      recoveredWaste: 797439.07,
+      marginalCPA: 50,
+      baselineSpend: 5335509.90,
+      baselineConversions: 126461.70,
+      baselineRevenue: 17238801.23,
+    });
+    const kpi = { ...BASE_MOCK_KPI, totalWaste: 797439.07 };
+    const analytics = computeExecutiveAnalytics(BASE_MOCK_KEYWORDS, { ...BASE_MOCK_THRESHOLDS, targetCPA: 50 }, kpi, '$');
+
+    const calloutNodes = flattenTree(FormulaCallout({ reallocation: realloc, analytics, currency: '$' }));
+    const calloutText = calloutNodes.map(getNodeText).join(' ');
+    assert.ok(
+      calloutText.includes('/ Marginal CPA'),
+      `FormulaCallout must render "/" division operator in substitution line, got: ${calloutText}`
+    );
+    assert.ok(
+      !calloutText.includes('÷'),
+      'FormulaCallout must replace fragile "÷" with explicit "/" operator'
+    );
+    const hasUppercaseBadge = calloutNodes.some((node) => {
+      const text = getNodeText(node);
+      return text.includes('γ') && getFlattenedStyle(node).textTransform === 'uppercase';
+    });
+    assert.strictEqual(hasUppercaseBadge, false, 'Badge containing "γ" must not apply textTransform: uppercase (turns γ into Γ)');
+
+    const deckBlob = await generatePdfBlob(
+      React.createElement(ForensicDeck, {
+        organizationTitle: 'Typography Audit Deck',
+        currencySymbol: '$',
+        kpi,
+        reallocation: realloc,
+        keywords: BASE_MOCK_KEYWORDS,
+        analytics,
+      })
+    );
+    const pdfText = execFileSync('pdftotext', ['-', '-'], {
+      input: Buffer.from(await deckBlob.arrayBuffer()),
+      encoding: 'utf8',
+    });
+    assert.ok(pdfText.includes('γ = 0.75'), 'Compiled PDF text must preserve lowercase γ = 0.75 (not Γ)');
+    assert.ok(pdfText.includes('Δ'), 'Compiled PDF text must preserve Δ glyph');
+    assert.ok(pdfText.includes('Marginal CPA ($50.00)') && !pdfText.includes('÷'), 'Compiled PDF must render clean "/" substitution formula without ÷');
+  });
 });

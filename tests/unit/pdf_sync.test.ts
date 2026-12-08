@@ -96,4 +96,72 @@ describe('Vector PDF Synchronization & Multi-Currency Engine', () => {
     const zeroText = collectText(AuditOnePager({ kpi: { totalKeywords: 1, totalWaste: 500, collisionCount: 0, avgConfidence: 0.9, exactLockedCount: 0 }, reallocation: zeroRealloc, topKeywords: multiRow }));
     assert.ok(zeroText.includes('$0.00') && zeroText.includes('0.00x') && !zeroText.includes('NaN') && !zeroText.includes('Infinity'), 'Zero-conversion dataset must render $0.00/0.00x without NaN/Infinity');
   });
+
+  test('Issues 1, 2, 3, 4, 6 -> Hydrates AccountBaseline from KPI when reallocation omitted baseline, filters converting terms, conserves waterfall, and syncs lock counts', () => {
+    const baseline = { totalSpend: 5335509.90, totalConversions: 126461.70, totalConvValue: 17238801.23 };
+    const staleRealloc = calculateReallocationModel({ recoveredWaste: 797439.07, marginalCPA: 50, baselineSpend: 797439.07 * 5 });
+    assert.equal(staleRealloc.currentCPA, 0, 'Precondition: reallocation without baseline has 0 CPA');
+
+    const mixedKeywords: PersistedNegativeKeyword[] = [
+      { id: 'head-conv', sha256Hash: 'head-conv', keyword: 'noise cancelling headphones comparison', matchType: 'broad', clicks: 2000, cost: 25000, conversions: 188.5, marginalWaste: 15575, confidenceScore: 0.99, hasCollision: true, createdAt: 1 },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        id: `lock-${i}`,
+        sha256Hash: `lock-${i}`,
+        keyword: `protected brand term ${i}`,
+        matchType: 'exact' as const,
+        clicks: 25 + i,
+        cost: 120 + i,
+        conversions: 0,
+        marginalWaste: 120 + i,
+        confidenceScore: 0.96,
+        hasCollision: true,
+        collidingTerm: `safe term ${i}`,
+        createdAt: i + 2,
+      })),
+      { id: 'exp-1', sha256Hash: 'exp-1', keyword: 'low sample waste query', matchType: 'broad', clicks: 54050, cost: 72611.87, conversions: 0, marginalWaste: 0, confidenceScore: 0.45, hasCollision: false, createdAt: 20 },
+    ];
+
+    const liveKpi: KPISummary & {
+      accountBaseline: typeof baseline;
+      exploratoryClicks: number;
+      reallocationYieldConvs: number;
+      waterfallMicros: { securedMicros: number; exploratoryMicros: number; wasteMicros: number; totalSpendMicros: number };
+    } = {
+      totalKeywords: mixedKeywords.length,
+      totalWaste: 797439.07,
+      collisionCount: 7,
+      exactLockedCount: 0,
+      avgConfidence: 0.91,
+      accountBaseline: baseline,
+      exploratoryClicks: 54050,
+      reallocationYieldConvs: 1419.21,
+      waterfallMicros: {
+        securedMicros: Math.round(4465458.96 * 1e6),
+        exploratoryMicros: Math.round(72611.87 * 1e6),
+        wasteMicros: Math.round(797439.07 * 1e6),
+        totalSpendMicros: Math.round(5335509.90 * 1e6),
+      },
+    };
+
+    const analytics = computeExecutiveAnalytics(mixedKeywords, { targetCPA: 50, minClicks: 10 }, liveKpi, '$');
+    const onePagerText = collectText(AuditOnePager({ kpi: liveKpi, reallocation: staleRealloc, topKeywords: mixedKeywords, analytics }));
+    for (const token of ['$42.19', '3.23x', '$35.49', '3.27x', '1,419.21', '54,050']) {
+      assert.ok(onePagerText.includes(token), `AuditOnePager must hydrate "${token}" from AccountBaseline & canonical snapshot`);
+    }
+    assert.ok(!onePagerText.includes('$2,809.45'), 'AuditOnePager must never emit fallback $2,809.45 Projected CPA');
+    assert.ok(!onePagerText.includes('noise cancelling headphones comparison'), 'AuditOnePager must never emit converting query in top exclusions');
+
+    const ch1Text = collectText(Chapter1Summary({ organizationTitle: 'Test', accentColor: '#10b981', kpi: liveKpi, reallocation: staleRealloc, analytics, wastePercentage: 14.9, protectedConflictsCount: 6 }));
+    assert.ok(ch1Text.includes('6 Locks') || ch1Text.includes('6 Exact Locks'), `Chapter 1 lock badge must show 6 locks matching Chapter 4, got: ${ch1Text}`);
+    assert.ok(ch1Text.includes('+1,419 Conv.'), 'Chapter 1 must display canonical +1,419 Conv.');
+
+    const ch2Text = collectText(Chapter2Reallocation({ kpi: liveKpi, reallocation: staleRealloc, analytics, currency: '$' }));
+    for (const token of ['$35.49', '$42.19', '3.23x', '3.27x', '126,461.70', '127,880.91']) {
+      assert.ok(ch2Text.includes(token), `Chapter 2 must display "${token}" from AccountBaseline, got: ${ch2Text}`);
+    }
+
+    const ch3Text = collectText(Chapter3SearchTerms({ keywords: mixedKeywords, analytics, currency: '$' }));
+    assert.ok(!ch3Text.includes('noise cancelling headphones comparison'), 'Chapter 3 negative table must never render converting head term');
+    assert.ok(ch3Text.includes('54,050'), 'Chapter 3 must display canonical 54,050 exploratory clicks');
+  });
 });

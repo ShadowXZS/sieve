@@ -64,7 +64,7 @@ export function aggregateKeywordsByNormalizedQuery(
     const clicks = typeof kw.clicks === 'number' && Number.isFinite(kw.clicks) ? kw.clicks : 0;
     const cost = typeof kw.cost === 'number' && Number.isFinite(kw.cost) ? kw.cost : 0;
     const conversions = typeof kw.conversions === 'number' && Number.isFinite(kw.conversions) ? kw.conversions : 0;
-    const waste = typeof kw.marginalWaste === 'number' && Number.isFinite(kw.marginalWaste) ? kw.marginalWaste : cost;
+    const waste = conversions > 0 ? 0 : (typeof kw.marginalWaste === 'number' && Number.isFinite(kw.marginalWaste) ? kw.marginalWaste : cost);
     const occ = typeof kw.occurrenceCount === 'number' && Number.isFinite(kw.occurrenceCount) ? kw.occurrenceCount : 1;
 
     const existing = map.get(key);
@@ -80,6 +80,7 @@ export function aggregateKeywordsByNormalizedQuery(
     } else {
       const nextHasCollision = existing.hasCollision || kw.hasCollision;
       const preferNewDisplay = kw.matchType === 'exact' && existing.matchType !== 'exact';
+      const nextConversions = (existing.conversions ?? 0) + conversions;
       map.set(key, {
         ...existing,
         keyword: preferNewDisplay ? kw.keyword : existing.keyword,
@@ -89,8 +90,8 @@ export function aggregateKeywordsByNormalizedQuery(
         confidenceScore: Math.max(existing.confidenceScore ?? 0, kw.confidenceScore ?? 0),
         clicks: (existing.clicks ?? 0) + clicks,
         cost: roundMoney((existing.cost ?? 0) + cost),
-        conversions: (existing.conversions ?? 0) + conversions,
-        marginalWaste: roundMoney((existing.marginalWaste ?? 0) + waste),
+        conversions: nextConversions,
+        marginalWaste: nextConversions > 0 ? 0 : roundMoney((existing.marginalWaste ?? 0) + waste),
         occurrenceCount: (existing.occurrenceCount ?? 1) + occ,
       });
     }

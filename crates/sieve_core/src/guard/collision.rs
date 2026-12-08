@@ -41,6 +41,22 @@ pub struct CollisionEvaluation {
     pub converting_queries_blocked: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct NegativeCandidate<'a> {
+    pub term: &'a [u8],
+    pub conversions_micros: i64,
+    pub cost_micros: i64,
+    pub proposed_mode: NegativeMatchMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvaluatedNegativeCandidate {
+    pub term: String,
+    pub conversions_micros: i64,
+    pub cost_micros: i64,
+    pub evaluation: CollisionEvaluation,
+}
+
 pub struct CollisionGuard {
     pub safe_list: SafeListIndex,
 }
@@ -75,6 +91,31 @@ impl CollisionGuard {
 
     pub fn add_safe_term_micros(&mut self, term: &[u8], conversions_micros: i64) {
         self.safe_list.add_safe_term_micros(term, conversions_micros);
+    }
+
+    /// Rejects any candidate with `conversions_micros > 0` and validates remaining
+    /// candidates via Broad token-subset + Phrase substring simulation against Safe-List.
+    pub fn filter_and_evaluate_candidates(
+        &self,
+        candidates: &[NegativeCandidate<'_>],
+    ) -> Vec<EvaluatedNegativeCandidate> {
+        let mut results = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            if cand.conversions_micros > 0 {
+                continue;
+            }
+            let evaluation = self.evaluate_negative(cand.term, cand.proposed_mode);
+            if evaluation.suppressed || evaluation.forced_match.is_empty() {
+                continue;
+            }
+            results.push(EvaluatedNegativeCandidate {
+                term: core::str::from_utf8(cand.term).unwrap_or("").to_string(),
+                conversions_micros: 0,
+                cost_micros: cand.cost_micros,
+                evaluation,
+            });
+        }
+        results
     }
 
     /// Evaluates a candidate negative rule under `proposed_mode` (`Broad`, `Phrase`, or `Exact`)
@@ -364,5 +405,51 @@ mod tests {
         // 5. Non-converting term ("free pdf manual") must NOT trigger collision
         let res_non_conv = guard.evaluate_negative(b"free pdf", NegativeMatchMode::Broad);
         assert!(!res_non_conv.has_collision);
+    }
+
+    #[test]
+    fn test_zero_conversion_only_negative_filter_and_simulation() {
+        let mut guard = CollisionGuard::new();
+        guard.add_safe_term(b"running shoes", 719.0);
+        guard.add_safe_term(b"ultrawide monitor worth it", 168.5);
+        guard.add_safe_term(b"mechanical keyboard price", 182.0);
+        guard.add_safe_term(b"noise cancelling headphones comparison", 188.5);
+
+        let candidates = [
+            NegativeCandidate {
+                term: b"noise cancelling headphones comparison",
+                conversions_micros: 188_500_000,
+                cost_micros: 50_000_000,
+                proposed_mode: NegativeMatchMode::Broad,
+            },
+            NegativeCandidate {
+                term: b"worth ultrawide",
+                conversions_micros: 0,
+                cost_micros: 40_000_000,
+                proposed_mode: NegativeMatchMode::Broad,
+            },
+            NegativeCandidate {
+                term: b"keyboard price",
+                conversions_micros: 0,
+                cost_micros: 25_000_000,
+                proposed_mode: NegativeMatchMode::Phrase,
+            },
+            NegativeCandidate {
+                term: b"free pdf manual",
+                conversions_micros: 0,
+                cost_micros: 15_000_000,
+                proposed_mode: NegativeMatchMode::Broad,
+            },
+        ];
+
+        let evaluated = guard.filter_and_evaluate_candidates(&candidates);
+        assert_eq!(evaluated.len(), 3, "Converting term must be excluded from negative candidates");
+        assert!(
+            evaluated.iter().all(|item| item.conversions_micros == 0 && item.evaluation.converting_queries_blocked == 0),
+            "Zero converting terms or blocked converting queries permitted"
+        );
+        assert_eq!(evaluated[0].evaluation.forced_match, "[worth ultrawide]");
+        assert_eq!(evaluated[1].evaluation.forced_match, "[keyboard price]");
+        assert_eq!(evaluated[2].evaluation.forced_match, "free pdf manual");
     }
 }

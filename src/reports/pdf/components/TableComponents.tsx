@@ -53,7 +53,10 @@ export const TopExclusionsTable: React.FC<TopExclusionsTableProps> = ({
   limit = 6,
   showConfidence = false,
 }) => {
-  const displayList = aggregateKeywordsByNormalizedQuery(keywords).slice(0, limit);
+  const nonConverting = keywords.filter((k) => (k.conversions ?? 0) <= 0);
+  const displayList = aggregateKeywordsByNormalizedQuery(nonConverting)
+    .filter((k) => (k.conversions ?? 0) <= 0)
+    .slice(0, limit);
 
   return (
     <View style={styles.table}>

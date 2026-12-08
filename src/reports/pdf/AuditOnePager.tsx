@@ -7,7 +7,7 @@
 import React from 'react';
 import { Document, Page, Text, View } from '@react-pdf/renderer';
 import type { KPISummary, SieveThresholds, SieveMetricsMicros } from '../../state/useSieveStore.ts';
-import { reconcilePdfSnapshot, type ReallocationModel } from '../reallocation.ts';
+import { reconcilePdfSnapshot, type AccountBaseline, type ReallocationModel } from '../reallocation.ts';
 import type { PersistedNegativeKeyword } from '../../workers/protocol.ts';
 import { formatCurrency, normalizeCurrencySymbol, type SupportedCurrency } from '../../utils/currency.ts';
 import { computeExecutiveAnalytics, type ExecutiveAnalytics } from '../../utils/executiveAnalytics.ts';
@@ -35,6 +35,7 @@ export interface AuditOnePagerProps {
   redactPii?: boolean;
   zeroLeakAttestationHash?: string;
   metrics?: SieveMetricsMicros;
+  accountBaseline?: AccountBaseline;
 }
 
 export const AuditOnePager: React.FC<AuditOnePagerProps> = ({
@@ -50,9 +51,11 @@ export const AuditOnePager: React.FC<AuditOnePagerProps> = ({
   thresholds,
   redactPii = true,
   metrics,
+  accountBaseline,
 }) => {
   const activeCurrency: SupportedCurrency = normalizeCurrencySymbol(currencySymbol);
   const effectiveTopKeywords = redactPii ? scrubKeywordList(topKeywords).scrubbed : topKeywords;
+  const exclusionKeywords = effectiveTopKeywords.filter((k) => (k.conversions ?? 0) <= 0);
   const effectiveNotes = notes && redactPii ? scrubPiiText(notes).scrubbedText : notes;
   const effectiveOrgTitle = organizationTitle && redactPii ? scrubPiiText(organizationTitle).scrubbedText : organizationTitle;
 
@@ -63,7 +66,7 @@ export const AuditOnePager: React.FC<AuditOnePagerProps> = ({
     activeCurrency
   );
 
-  const reconciled = reconcilePdfSnapshot({ analytics: rawAnalytics, reallocation, currency: activeCurrency, kpi, metrics });
+  const reconciled = reconcilePdfSnapshot({ analytics: rawAnalytics, reallocation, currency: activeCurrency, kpi, metrics, accountBaseline });
 
   return (
     <Document title={`${effectiveOrgTitle} - Executive Audit`} author="Sieve Zero-Server Core">
@@ -125,7 +128,7 @@ export const AuditOnePager: React.FC<AuditOnePagerProps> = ({
 
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>Top Negative Exclusion Targets by Waste</Text>
-          <TopExclusionsTable keywords={effectiveTopKeywords} currency={activeCurrency} limit={6} showConfidence={false} />
+          <TopExclusionsTable keywords={exclusionKeywords} currency={activeCurrency} limit={6} showConfidence={false} />
         </View>
 
         {effectiveNotes && (

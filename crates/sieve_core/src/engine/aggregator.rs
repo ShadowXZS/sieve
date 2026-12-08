@@ -10,10 +10,15 @@ use core::fmt::Write;
 use hashbrown::HashMap;
 
 use crate::engine::long_tail::FragmentedLongTailAggregator;
+use crate::guard::collision::{CollisionGuard, NegativeMatchMode};
 use crate::schema::detector::{
     contains_ignore_case, detect_platform_schema, parse_clicks_u64, parse_localized_micros,
     resolve_schema_mapping, starts_with_ignore_case, PlatformSchema, SchemaMapping,
     MICROS_PER_UNIT,
+};
+use crate::stats::bayesian::calculate_wilson_score;
+use crate::stats::cpa_drag::{
+    calculate_cpa_drag_micros, calculate_projected_cpa_micros, calculate_reallocation_yield,
 };
 use crate::tokenizer::ngram::tokenize_ngrams;
 
@@ -42,9 +47,11 @@ pub struct NGramAggregator {
     pub summary_clicks: u64,
     pub summary_cost_micros: i64,
     pub summary_conversions_micros: i64,
+    pub summary_revenue_micros: i64,
     pub aggregated_clicks: u64,
     pub aggregated_cost_micros: i64,
     pub aggregated_conversions_micros: i64,
+    pub aggregated_revenue_micros: i64,
 }
 
 impl Default for NGramAggregator {
@@ -62,9 +69,11 @@ impl NGramAggregator {
             summary_clicks: 0,
             summary_cost_micros: 0,
             summary_conversions_micros: 0,
+            summary_revenue_micros: 0,
             aggregated_clicks: 0,
             aggregated_cost_micros: 0,
             aggregated_conversions_micros: 0,
+            aggregated_revenue_micros: 0,
         }
     }
 
@@ -75,9 +84,11 @@ impl NGramAggregator {
         self.summary_clicks = 0;
         self.summary_cost_micros = 0;
         self.summary_conversions_micros = 0;
+        self.summary_revenue_micros = 0;
         self.aggregated_clicks = 0;
         self.aggregated_cost_micros = 0;
         self.aggregated_conversions_micros = 0;
+        self.aggregated_revenue_micros = 0;
     }
 
     #[inline(always)]
@@ -111,20 +122,46 @@ impl NGramAggregator {
 
     #[inline(always)]
     pub fn record_summary(&mut self, clicks: u64, cost_micros: i64, conversions_micros: i64) {
+        self.record_summary_with_revenue(clicks, cost_micros, conversions_micros, 0);
+    }
+
+    #[inline(always)]
+    pub fn record_summary_with_revenue(
+        &mut self,
+        clicks: u64,
+        cost_micros: i64,
+        conversions_micros: i64,
+        revenue_micros: i64,
+    ) {
         self.summary_clicks = self.summary_clicks.saturating_add(clicks);
         self.summary_cost_micros = self.summary_cost_micros.saturating_add(cost_micros);
         self.summary_conversions_micros = self
             .summary_conversions_micros
             .saturating_add(conversions_micros);
+        self.summary_revenue_micros = self.summary_revenue_micros.saturating_add(revenue_micros);
     }
 
     #[inline(always)]
     pub fn record_query_row(&mut self, clicks: u64, cost_micros: i64, conversions_micros: i64) {
+        self.record_query_row_with_revenue(clicks, cost_micros, conversions_micros, 0);
+    }
+
+    #[inline(always)]
+    pub fn record_query_row_with_revenue(
+        &mut self,
+        clicks: u64,
+        cost_micros: i64,
+        conversions_micros: i64,
+        revenue_micros: i64,
+    ) {
         self.aggregated_clicks = self.aggregated_clicks.saturating_add(clicks);
         self.aggregated_cost_micros = self.aggregated_cost_micros.saturating_add(cost_micros);
         self.aggregated_conversions_micros = self
             .aggregated_conversions_micros
             .saturating_add(conversions_micros);
+        self.aggregated_revenue_micros = self
+            .aggregated_revenue_micros
+            .saturating_add(revenue_micros);
     }
 }
 
@@ -512,10 +549,20 @@ impl SieveEngine {
                             || starts_with_ignore_case(query_field, b"summary");
 
                         if is_summary {
-                            self.aggregator.record_summary(clicks, cost_micros, conversions_micros);
+                            self.aggregator.record_summary_with_revenue(
+                                clicks,
+                                cost_micros,
+                                conversions_micros,
+                                revenue_micros,
+                            );
                         } else {
                             self.raw_rows_evaluated += 1;
-                            self.aggregator.record_query_row(clicks, cost_micros, conversions_micros);
+                            self.aggregator.record_query_row_with_revenue(
+                                clicks,
+                                cost_micros,
+                                conversions_micros,
+                                revenue_micros,
+                            );
 
                             let match_type = resolve_match_type(query_field, &fields[..count], &mapping);
                             let clean_raw = strip_match_syntax(query_field);
@@ -1243,6 +1290,274 @@ impl SieveEngine {
         let _ = cursor.write_str("]}");
         cursor.pos
     }
+
+    /// Returns the canonical integer-micro account baseline across evaluated query rows.
+    pub fn account_baseline(&self) -> AccountBaseline {
+        if self.raw_rows_evaluated > 0 {
+            AccountBaseline {
+                total_spend_micros: self.aggregator.aggregated_cost_micros,
+                total_conv_value_micros: self.aggregator.aggregated_revenue_micros,
+                total_conversions_micros: self.aggregator.aggregated_conversions_micros,
+            }
+        } else {
+            AccountBaseline {
+                total_spend_micros: self.aggregator.summary_cost_micros,
+                total_conv_value_micros: self.aggregator.summary_revenue_micros,
+                total_conversions_micros: self.aggregator.summary_conversions_micros,
+            }
+        }
+    }
+
+    /// Writes `[total_spend_micros, total_conv_value_micros, total_conversions_micros]` into `out`.
+    pub fn write_account_baseline_micros(&self, out: &mut [i64; 3]) {
+        let base = self.account_baseline();
+        out[0] = base.total_spend_micros;
+        out[1] = base.total_conv_value_micros;
+        out[2] = base.total_conversions_micros;
+    }
+
+    /// Exports `AccountBaseline` JSON (`total_spend_micros`, `total_conv_value_micros`, `total_conversions_micros`, `baseline_cpa_micros`, `baseline_roas`).
+    pub fn export_account_baseline_json(&self, output: &mut [u8]) -> usize {
+        let base = self.account_baseline();
+        let mut cursor = BufCursor { buf: output, pos: 0 };
+        let _ = write!(
+            cursor,
+            r#"{{"total_spend_micros":{},"total_conv_value_micros":{},"total_conversions_micros":{},"baseline_cpa_micros":{},"baseline_roas":{:.6}}}"#,
+            base.total_spend_micros,
+            base.total_conv_value_micros,
+            base.total_conversions_micros,
+            base.baseline_cpa_micros(),
+            base.baseline_roas()
+        );
+        cursor.pos
+    }
+
+    /// Computes a single canonical econometric audit snapshot with exact integer spend waterfall conservation,
+    /// `conversions_micros == 0`-only negative candidates checked against `CollisionGuard`,
+    /// and separate bid-throttling diagnostics for high-CPA converting queries.
+    pub fn compute_audit_snapshot(&self, target_cpa_micros: i64, min_clicks: u64) -> AuditSnapshot {
+        let baseline = self.account_baseline();
+        let sorted = self.sorted_query_aggregates();
+        let sample_floor = min_clicks.max(1);
+        let safe_target = target_cpa_micros.max(0);
+
+        let mut total_clicks: u64 = 0;
+        let mut guard = CollisionGuard::new();
+
+        for item in &sorted {
+            total_clicks = total_clicks.saturating_add(item.total_clicks);
+            if item.total_conversions_micros > 0 {
+                guard.add_safe_term_micros(item.query, item.total_conversions_micros);
+            }
+        }
+
+        let ceiling_micros = if total_clicks > 0 && safe_target > 0 && baseline.total_conversions_micros > 0 {
+            let cvr = (baseline.total_conversions_micros as f64 / MICROS_PER_UNIT as f64)
+                / (total_clicks as f64);
+            (cvr * (safe_target as f64)).round() as i64
+        } else {
+            0
+        };
+
+        let mut secured_micros: i64 = 0;
+        let mut exploratory_micros: i64 = 0;
+        let mut waste_micros: i64 = 0;
+        let mut exploratory_clicks: u64 = 0;
+        let mut negative_exclusions: Vec<NegativeExclusionAuditItem> = Vec::new();
+        let mut bid_throttling_diagnostics: Vec<BidThrottlingDiagnostic> = Vec::new();
+
+        for item in &sorted {
+            let cost = item.total_cost_micros.max(0);
+            let convs_micros = item.total_conversions_micros.max(0);
+            let clicks = item.total_clicks;
+            let cpc_micros = if clicks > 0 {
+                cost / (clicks as i64)
+            } else {
+                0
+            };
+
+            if convs_micros > 0 {
+                let convs = convs_micros as f64 / MICROS_PER_UNIT as f64;
+                let (actual_cpa_micros, drag_micros, _) =
+                    calculate_cpa_drag_micros(cost, convs, safe_target);
+                waste_micros = waste_micros.saturating_add(drag_micros);
+                secured_micros = secured_micros.saturating_add(cost.saturating_sub(drag_micros));
+                if drag_micros > 0 {
+                    bid_throttling_diagnostics.push(BidThrottlingDiagnostic {
+                        term: core::str::from_utf8(item.query).unwrap_or("").to_string(),
+                        clicks,
+                        cost_micros: cost,
+                        conversions_micros: convs_micros,
+                        actual_cpa_micros,
+                        excess_drag_micros: drag_micros,
+                    });
+                }
+                continue;
+            }
+
+            if clicks > 0 && clicks < sample_floor {
+                exploratory_clicks = exploratory_clicks.saturating_add(clicks);
+            }
+
+            let (_lower, upper) = calculate_wilson_score(clicks, 0, 1.96);
+            let conf = 1.0 - upper;
+            let is_confirmed_waste = conf >= 0.90 && cost >= safe_target;
+            let is_low_sample =
+                (clicks > 0 && clicks < sample_floor) || (safe_target > 0 && cost < safe_target);
+            let is_exploratory = !is_confirmed_waste
+                && (is_low_sample
+                    || conf <= 0.85
+                    || (ceiling_micros > 0 && cpc_micros >= ceiling_micros));
+
+            if is_exploratory {
+                exploratory_micros = exploratory_micros.saturating_add(cost);
+            } else if !item.has_collision {
+                waste_micros = waste_micros.saturating_add(cost);
+                let eval = guard.evaluate_negative(item.query, NegativeMatchMode::Broad);
+                if !eval.suppressed && !eval.forced_match.is_empty() {
+                    negative_exclusions.push(NegativeExclusionAuditItem {
+                        term: core::str::from_utf8(item.query).unwrap_or("").to_string(),
+                        forced_match: eval.forced_match,
+                        match_type: eval.exclusion_type,
+                        clicks,
+                        cost_micros: cost,
+                        conversions_micros: 0,
+                        has_collision: eval.has_collision || item.has_collision,
+                        converting_queries_blocked: eval.converting_queries_blocked,
+                    });
+                }
+            } else {
+                secured_micros = secured_micros.saturating_add(cost);
+            }
+        }
+
+        debug_assert_eq!(
+            secured_micros + exploratory_micros + waste_micros,
+            baseline.total_spend_micros,
+            "Spend waterfall conservation invariant violated"
+        );
+
+        let reallocation_yield_convs =
+            calculate_reallocation_yield(waste_micros, safe_target, 0.75);
+        let projected_cpa_micros = calculate_projected_cpa_micros(
+            baseline.total_spend_micros,
+            waste_micros,
+            baseline.total_conversions_micros,
+            reallocation_yield_convs,
+        );
+
+        AuditSnapshot {
+            baseline,
+            secured_micros,
+            exploratory_micros,
+            waste_micros,
+            exploratory_clicks,
+            reallocation_yield_convs,
+            projected_cpa_micros,
+            negative_exclusions,
+            bid_throttling_diagnostics,
+        }
+    }
+
+    /// Exports the canonical `AuditSnapshot` summary and top diagnostics as compact JSON.
+    pub fn export_audit_snapshot_json(
+        &self,
+        target_cpa_micros: i64,
+        min_clicks: u64,
+        output: &mut [u8],
+    ) -> usize {
+        let snap = self.compute_audit_snapshot(target_cpa_micros, min_clicks);
+        let mut cursor = BufCursor { buf: output, pos: 0 };
+        let _ = write!(
+            cursor,
+            r#"{{"account_baseline":{{"total_spend_micros":{},"total_conv_value_micros":{},"total_conversions_micros":{},"baseline_cpa_micros":{},"baseline_roas":{:.6}}},"secured_micros":{},"exploratory_micros":{},"waste_micros":{},"exploratory_clicks":{},"reallocation_yield_convs":{:.2},"projected_cpa_micros":{},"negative_exclusions_count":{},"bid_throttling_count":{}}}"#,
+            snap.baseline.total_spend_micros,
+            snap.baseline.total_conv_value_micros,
+            snap.baseline.total_conversions_micros,
+            snap.baseline.baseline_cpa_micros(),
+            snap.baseline.baseline_roas(),
+            snap.secured_micros,
+            snap.exploratory_micros,
+            snap.waste_micros,
+            snap.exploratory_clicks,
+            snap.reallocation_yield_convs,
+            snap.projected_cpa_micros,
+            snap.negative_exclusions.len(),
+            snap.bid_throttling_diagnostics.len()
+        );
+        cursor.pos
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountBaseline {
+    pub total_spend_micros: i64,
+    pub total_conv_value_micros: i64,
+    pub total_conversions_micros: i64,
+}
+
+impl AccountBaseline {
+    #[inline]
+    pub fn baseline_cpa_micros(&self) -> i64 {
+        if self.total_conversions_micros <= 0 || self.total_spend_micros <= 0 {
+            return 0;
+        }
+        let convs = (self.total_conversions_micros as f64) / (MICROS_PER_UNIT as f64);
+        let cpa = (self.total_spend_micros as f64) / convs;
+        if cpa.is_finite() && cpa > 0.0 {
+            cpa.round() as i64
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn baseline_roas(&self) -> f64 {
+        if self.total_spend_micros <= 0 || self.total_conversions_micros <= 0 {
+            return 0.0;
+        }
+        let roas = (self.total_conv_value_micros as f64) / (self.total_spend_micros as f64);
+        if roas.is_finite() && roas > 0.0 {
+            roas
+        } else {
+            0.0
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NegativeExclusionAuditItem {
+    pub term: String,
+    pub forced_match: String,
+    pub match_type: &'static str,
+    pub clicks: u64,
+    pub cost_micros: i64,
+    pub conversions_micros: i64,
+    pub has_collision: bool,
+    pub converting_queries_blocked: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BidThrottlingDiagnostic {
+    pub term: String,
+    pub clicks: u64,
+    pub cost_micros: i64,
+    pub conversions_micros: i64,
+    pub actual_cpa_micros: i64,
+    pub excess_drag_micros: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuditSnapshot {
+    pub baseline: AccountBaseline,
+    pub secured_micros: i64,
+    pub exploratory_micros: i64,
+    pub waste_micros: i64,
+    pub exploratory_clicks: u64,
+    pub reallocation_yield_convs: f64,
+    pub projected_cpa_micros: i64,
+    pub negative_exclusions: Vec<NegativeExclusionAuditItem>,
+    pub bid_throttling_diagnostics: Vec<BidThrottlingDiagnostic>,
 }
 
 struct AggregatedQueryView<'a> {
@@ -1681,5 +1996,75 @@ mod tests {
         assert_eq!(engine.aggregator.aggregated_clicks, 5);
         assert_eq!(engine.aggregator.aggregated_cost_micros, 12_500_000);
         assert_eq!(engine.aggregator.aggregated_conversions_micros, 0);
+    }
+
+    #[test]
+    fn test_forensic_audit_snapshot_100k_invariants() {
+        let csv_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/google_ads_search_terms_100k.csv"
+        );
+        let csv_bytes = std::fs::read(csv_path).expect("100k csv fixture must exist");
+        let mut engine = SieveEngine::new();
+        assert_eq!(engine.ingest_chunk(&csv_bytes, true), 0);
+
+        let baseline = engine.account_baseline();
+        assert_eq!(baseline.total_spend_micros, 5_335_509_900_000);
+        assert_eq!(baseline.total_conv_value_micros, 17_238_801_230_000);
+        assert_eq!(baseline.total_conversions_micros, 126_461_700_000);
+
+        let snapshot = engine.compute_audit_snapshot(50_000_000, 10);
+        assert_eq!(
+            snapshot.secured_micros + snapshot.exploratory_micros + snapshot.waste_micros,
+            baseline.total_spend_micros,
+            "Spend waterfall must conserve total spend to the exact micro"
+        );
+        assert_eq!(snapshot.waste_micros, 797_439_070_000);
+        assert!((snapshot.reallocation_yield_convs - 1419.21).abs() < 0.01);
+        assert_eq!(snapshot.exploratory_clicks, 54_050);
+
+        // Slider invariant across multiple target CPA and min_clicks settings
+        for (cpa, clicks) in [(25_000_000, 5), (50_000_000, 10), (100_000_000, 20)] {
+            let s = engine.compute_audit_snapshot(cpa, clicks);
+            assert_eq!(
+                s.secured_micros + s.exploratory_micros + s.waste_micros,
+                baseline.total_spend_micros,
+                "Waterfall conservation must hold for slider ({}, {})",
+                cpa,
+                clicks
+            );
+        }
+
+        // Issue 2: zero converting terms in negative exclusions; high-CPA converting term in bid diagnostics
+        assert!(
+            snapshot
+                .negative_exclusions
+                .iter()
+                .all(|n| n.conversions_micros == 0 && n.converting_queries_blocked == 0),
+            "Negative exclusions must never include conversions > 0 or block converting queries"
+        );
+        assert!(
+            !snapshot
+                .negative_exclusions
+                .iter()
+                .any(|n| n.term == "noise cancelling headphones comparison"),
+            "Converting query 'noise cancelling headphones comparison' must never appear in negative exclusions"
+        );
+        assert!(
+            snapshot
+                .bid_throttling_diagnostics
+                .iter()
+                .any(|d| d.term == "noise cancelling headphones comparison" && d.conversions_micros > 0),
+            "High-CPA converting query must route to bid_throttling_diagnostics"
+        );
+
+        // Zero conversion edge case: baseline_roas == 0 without NaN
+        let mut zero_eng = SieveEngine::new();
+        let zero_csv = "Search term,Campaign,Ad group,Clicks,Cost,Conversions,Conv. value\nzero conv term,C1,AG1,12,100.00,0,0.00\n";
+        assert_eq!(zero_eng.ingest_chunk(zero_csv.as_bytes(), true), 0);
+        let zero_base = zero_eng.account_baseline();
+        assert_eq!(zero_base.total_conversions_micros, 0);
+        assert_eq!(zero_base.baseline_roas(), 0.0);
+        assert!(!zero_base.baseline_roas().is_nan());
     }
 }

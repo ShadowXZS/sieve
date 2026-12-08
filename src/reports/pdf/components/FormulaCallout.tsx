@@ -6,7 +6,7 @@
 
 import React from 'react';
 import { View, Text } from '@react-pdf/renderer';
-import { executivePdfStyles as styles } from '../styles.ts';
+import { executivePdfStyles as styles, CERTIFIED_PDF_FONT } from '../styles.ts';
 import { formatYieldConversions, type ReallocationModel } from '../../reallocation.ts';
 import type { ExecutiveAnalytics } from '../../../utils/executiveAnalytics.ts';
 import { formatCurrency, type SupportedCurrency } from '../../../utils/currency.ts';
@@ -33,17 +33,17 @@ export const FormulaCallout: React.FC<FormulaCalloutProps> = ({
         <Text style={styles.formulaTitle}>
           Deterministic Capital Reallocation Model
         </Text>
-        <Text style={styles.formulaBadge}>
+        <Text style={[styles.formulaBadge, { fontFamily: CERTIFIED_PDF_FONT, textTransform: 'none' }]}>
           Cobb-Douglas (γ = 0.75)
         </Text>
       </View>
 
-      <Text style={styles.formulaEquation}>
+      <Text style={[styles.formulaEquation, { fontFamily: CERTIFIED_PDF_FONT }]}>
         Δ Conversions = (Recovered Waste / Marginal CPA) ^ 0.75
       </Text>
 
-      <Text style={styles.formulaSubstitutions}>
-        Recovered Waste ({analytics.wasteBleed.formatted}) ÷ Marginal CPA ({formattedCpa}) ^ 0.75  [γ = 0.75 Cobb-Douglas Damping]
+      <Text style={[styles.formulaSubstitutions, { fontFamily: CERTIFIED_PDF_FONT }]}>
+        {`(Recovered Waste (${analytics.wasteBleed.formatted}) / Marginal CPA (${formattedCpa})) ^ 0.75  [γ = 0.75 Cobb-Douglas Damping]`}
       </Text>
 
       <Text style={styles.formulaOutcome}>

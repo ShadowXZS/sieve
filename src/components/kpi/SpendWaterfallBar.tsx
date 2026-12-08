@@ -9,6 +9,7 @@
 import React, { useMemo } from 'react';
 import { Layers, ArrowRight } from 'lucide-react';
 import { useSieveStore, formatCurrencyMicros } from '../../state/useSieveStore.ts';
+import { formatYieldConversions } from '../../reports/reallocation.ts';
 import type { CurrencyMicros } from '../../domain/types/index.ts';
 
 export interface SpendWaterfallBarProps { className?: string; }
@@ -20,85 +21,35 @@ export const SpendWaterfallBar: React.FC<SpendWaterfallBarProps> = ({ className 
   const { securedSpendMicros, exploratorySpendMicros, wasteSpendMicros, totalSpendMicros } = metrics;
   const total = (totalSpendMicros > 0n ? totalSpendMicros : (securedSpendMicros + exploratorySpendMicros + wasteSpendMicros)) as CurrencyMicros;
 
-  // Compute normalized segment percentages guaranteed to sum to exactly 100.0%
-  const { securedWidth, exploratoryWidth, wasteWidth } = useMemo(() => {
-    if (total > 0n) {
-      const sPct = Math.round(Number((securedSpendMicros * 10000n) / total) / 10) / 10;
-      const ePct = exploratorySpendMicros > 0n
-        ? Math.max(0.1, Math.round(Number((exploratorySpendMicros * 10000n) / total) / 10) / 10)
-        : 0.0;
-      const wPct = Math.round((100 - sPct - ePct) * 10) / 10;
-      return { securedWidth: sPct, exploratoryWidth: ePct, wasteWidth: wPct };
-    }
-    return { securedWidth: 50.0, exploratoryWidth: 25.0, wasteWidth: 25.0 };
-  }, [total, securedSpendMicros, exploratorySpendMicros, wasteSpendMicros]);
+  const securedWidth = total > 0n ? (metrics.securedPct ?? 0) : 50.0;
+  const exploratoryWidth = total > 0n ? (exploratorySpendMicros > 0n ? Math.max(0.1, metrics.exploratoryPct ?? 0) : 0.0) : 25.0;
+  const wasteWidth = total > 0n ? Math.max(0, Math.round((100 - securedWidth - exploratoryWidth) * 10) / 10) : 25.0;
 
   return (
-    <div
-      data-testid="spend-waterfall-bar-card"
-      className={`p-4 sm:p-5 rounded-xl bg-zinc-900/60 border border-zinc-800 backdrop-blur-sm transition-all duration-150 ease-out hover:border-zinc-700 ${className}`}
-    >
-      {/* Header */}
+    <div data-testid="spend-waterfall-bar-card" className={`p-4 sm:p-5 rounded-xl bg-zinc-900/60 border border-zinc-800 backdrop-blur-sm transition-all duration-150 ease-out hover:border-zinc-700 ${className}`}>
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-zinc-800/80 mb-4">
         <div className="flex items-center gap-3">
-          <div className="p-2 rounded-lg bg-indigo-500/10 text-indigo-400">
-            <Layers className="w-5 h-5" />
-          </div>
+          <div className="p-2 rounded-lg bg-indigo-500/10 text-indigo-400"><Layers className="w-5 h-5" /></div>
           <div>
-            <h3 className="text-sm font-semibold text-zinc-100 uppercase tracking-wider">
-              Spend Waterfall Breakdown
-            </h3>
-            <p className="text-xs text-zinc-400 mt-0.5">
-              Immediate structural breakdown of active account spend across efficiency tiers
-            </p>
+            <h3 className="text-sm font-semibold text-zinc-100 uppercase tracking-wider">Spend Waterfall Breakdown</h3>
+            <p className="text-xs text-zinc-400 mt-0.5">Immediate structural breakdown of active account spend across efficiency tiers</p>
           </div>
         </div>
-
-        {/* Total Spend Readout */}
         <div className="flex items-center gap-2 self-start sm:self-auto text-xs font-mono tabular-nums bg-zinc-800/40 px-3 py-1.5 rounded-lg border border-zinc-700/50">
           <span className="text-zinc-400">Total Analyzed Spend:</span>
-          <span data-testid="waterfall-total-spend" className="text-zinc-100 font-bold">
-            {formatCurrencyMicros(total, currency)}
-          </span>
+          <span data-testid="waterfall-total-spend" className="text-zinc-100 font-bold">{formatCurrencyMicros(total, currency)}</span>
         </div>
       </div>
 
-      {/* Main Stacked Waterfall Bar */}
       <div className="space-y-2">
         <div className="flex items-center justify-between text-xs font-mono tabular-nums text-zinc-400">
           <span>Capital Allocation Distribution</span>
           <span>100% Account Spend</span>
         </div>
-
-        <div
-          data-testid="waterfall-bar"
-          className="w-full h-4 sm:h-5 rounded-full overflow-hidden flex bg-zinc-800 p-0.5 gap-0.5"
-          role="progressbar"
-          aria-label="Account Spend Waterfall"
-        >
-          {/* Secured / Protected Segment (Emerald) */}
-          <div
-            data-testid="waterfall-segment-secured"
-            className="bg-emerald-500 hover:bg-emerald-400 transition-all duration-300 rounded-l-full relative group cursor-pointer"
-            style={{ width: `${securedWidth}%` }}
-            title={`Secured Spend: ${formatCurrencyMicros(securedSpendMicros, currency)} (${securedWidth}%)`}
-          />
-
-          {/* Exploratory High-Risk Segment (Amber) */}
-          <div
-            data-testid="waterfall-segment-exploratory"
-            className="bg-amber-500 hover:bg-amber-400 transition-all duration-300 relative group cursor-pointer"
-            style={{ width: `${exploratoryWidth}%` }}
-            title={`Exploratory High-Risk Spend: ${formatCurrencyMicros(exploratorySpendMicros, currency)} (${exploratoryWidth}%)`}
-          />
-
-          {/* Identified Waste Bleed Segment (Rose) */}
-          <div
-            data-testid="waterfall-segment-waste"
-            className="bg-rose-500 hover:bg-rose-400 transition-all duration-300 rounded-r-full relative group cursor-pointer"
-            style={{ width: `${wasteWidth}%` }}
-            title={`Identified Waste Bleed: ${formatCurrencyMicros(wasteSpendMicros, currency)} (${wasteWidth}%)`}
-          />
+        <div data-testid="waterfall-bar" className="w-full h-4 sm:h-5 rounded-full overflow-hidden flex bg-zinc-800 p-0.5 gap-0.5" role="progressbar" aria-label="Account Spend Waterfall">
+          <div data-testid="waterfall-segment-secured" className="bg-emerald-500 hover:bg-emerald-400 transition-all duration-300 rounded-l-full relative group cursor-pointer" style={{ width: `${securedWidth}%` }} title={`Secured Spend: ${formatCurrencyMicros(securedSpendMicros, currency)} (${securedWidth}%)`} />
+          <div data-testid="waterfall-segment-exploratory" className="bg-amber-500 hover:bg-amber-400 transition-all duration-300 relative group cursor-pointer" style={{ width: `${exploratoryWidth}%` }} title={`Exploratory High-Risk Spend: ${formatCurrencyMicros(exploratorySpendMicros, currency)} (${exploratoryWidth}%)`} />
+          <div data-testid="waterfall-segment-waste" className="bg-rose-500 hover:bg-rose-400 transition-all duration-300 rounded-r-full relative group cursor-pointer" style={{ width: `${wasteWidth}%` }} title={`Identified Waste Bleed: ${formatCurrencyMicros(wasteSpendMicros, currency)} (${wasteWidth}%)`} />
         </div>
       </div>
 
@@ -154,7 +105,7 @@ export const SpendWaterfallBar: React.FC<SpendWaterfallBarProps> = ({ className 
               <span className="font-mono tabular-nums text-xs text-emerald-400 flex items-center"><ArrowRight className="w-2.5 h-2.5 inline mr-0.5" />Lift</span>
             </div>
             <div data-testid="waterfall-reallocation-value" className="text-base sm:text-lg font-bold font-mono tabular-nums text-indigo-400">
-              +{metrics.incrementalConversions.toLocaleString()} Convs
+              +{formatYieldConversions(metrics.incrementalConversions)} Convs
             </div>
           </div>
           <div className="text-xs text-zinc-500 mt-2 font-mono tabular-nums">Annual: {formatCurrencyMicros(metrics.annualizedRecoveryMicros, currency)}</div>

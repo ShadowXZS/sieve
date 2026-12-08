@@ -78,6 +78,41 @@ pub fn calculate_reallocation_yield(
     }
 }
 
+/// Calculates projected CPA (in micros) after recovering recoverable waste:
+/// `(total_spend_micros - recovered_waste_micros) / (base_conversions + yield_convs)`.
+/// Guards against zero conversions and negative net spend without NaN or Inf.
+#[inline]
+pub fn calculate_projected_cpa_micros(
+    total_spend_micros: i64,
+    recovered_waste_micros: i64,
+    base_conversions_micros: i64,
+    yield_convs: f64,
+) -> i64 {
+    let base_convs = if base_conversions_micros > 0 {
+        (base_conversions_micros as f64) / 1_000_000.0
+    } else {
+        0.0
+    };
+    let safe_yield = if yield_convs.is_finite() && yield_convs > 0.0 {
+        yield_convs
+    } else {
+        0.0
+    };
+    let projected_convs = base_convs + safe_yield;
+    if projected_convs <= 0.0 {
+        return 0;
+    }
+    let net_spend_micros = total_spend_micros
+        .max(0)
+        .saturating_sub(recovered_waste_micros.max(0));
+    let projected_micros = (net_spend_micros as f64) / projected_convs;
+    if projected_micros.is_finite() && projected_micros > 0.0 {
+        projected_micros.round() as i64
+    } else {
+        0
+    }
+}
+
 /// Calculates CPA efficiency metrics and marginal waste drag.
 ///
 /// Strict Marginal Waste Definition:
@@ -188,5 +223,29 @@ mod tests {
         assert_eq!(calculate_reallocation_yield(100_000_000, -50_000_000, 0.75), 0.0);
         assert_eq!(calculate_reallocation_yield(100_000_000, 50_000_000, f64::NAN), 0.0);
         assert_eq!(calculate_reallocation_yield(100_000_000, 50_000_000, f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn test_projected_cpa_after_waste_recovery() {
+        // Issue 1: Projected CPA = ($5,335,509.90 - $797,439.07) / (126,461.70 + 1,419.21) = $35.49
+        let yield_convs = calculate_reallocation_yield(797_439_070_000, 50_000_000, 0.75);
+        assert!((yield_convs - 1419.21).abs() < 0.01);
+
+        let projected_cpa_micros = calculate_projected_cpa_micros(
+            5_335_509_900_000,
+            797_439_070_000,
+            126_461_700_000,
+            yield_convs,
+        );
+        let projected_cpa = projected_cpa_micros as f64 / 1_000_000.0;
+        assert!(
+            (projected_cpa - 35.49).abs() < 0.01,
+            "Projected CPA must be ~$35.49, got {}",
+            projected_cpa
+        );
+
+        // Zero conversion safety
+        assert_eq!(calculate_projected_cpa_micros(100_000_000, 0, 0, 0.0), 0);
+        assert_eq!(calculate_projected_cpa_micros(0, 0, 0, 0.0), 0);
     }
 }

@@ -6,7 +6,7 @@
 
 import React from 'react';
 import { Page, View, Text } from '@react-pdf/renderer';
-import { executivePdfStyles as styles, EXECUTIVE_COLOR_TOKENS } from '../styles.ts';
+import { executivePdfStyles as styles, EXECUTIVE_COLOR_TOKENS, CERTIFIED_PDF_FONT } from '../styles.ts';
 import type { PersistedNegativeKeyword, FragmentedLongTailResult, MatchTypeDilutionResult } from '../../../workers/protocol.ts';
 import type { ExecutiveAnalytics } from '../../../utils/executiveAnalytics.ts';
 import type { DilutionSummary } from '../../../domain/types/dilution.ts';
@@ -43,6 +43,7 @@ export const Chapter3SearchTerms: React.FC<Chapter3Props> = ({
   const boundaryDelta = bidElasticity ? formatCurrencyMicros(bidElasticity.cpcBoundaryDeltaMicros, activeCurrency) : (analytics?.exploratoryRisk?.formattedBoundaryDelta || zeroFmt);
   const zone = (bidElasticity ? bidElasticity.elasticityZone : (analytics?.exploratoryRisk?.elasticityZone || 'PROFITABLE')).toUpperCase();
   const exploratoryClicks = analytics?.exploratoryRisk?.highRiskClicks ?? 0;
+  const negativeExclusionKeywords = keywords.filter((k) => (k.conversions ?? 0) <= 0);
 
   let dilutionIndexText = '0.0%', budgetLostText = zeroFmt, dilutedQueriesCount = 0, avgInflationText = '1.00x';
   let hijackedRows: Array<{ query: string; exactCpc: string; broadCpc: string; inflationRatio: string; budgetLost: string }> = [];
@@ -95,7 +96,7 @@ export const Chapter3SearchTerms: React.FC<Chapter3Props> = ({
         <Text style={[styles.cardLabel, { color: EXECUTIVE_COLOR_TOKENS.highRisk.text }]}>Bid Elasticity Diagnostics</Text>
         <Text style={[styles.calloutText, { marginTop: 3 }]}>• Optimal Bid Ceiling: {optimalCeiling} (Zone: {zone})</Text>
         <Text style={[styles.calloutText, { marginTop: 2 }]}>• Converting Median CPC: {convertingMedian} vs Non-Converting Median CPC: {nonConvertingMedian}</Text>
-        <Text style={[styles.calloutText, { marginTop: 2 }]}>• Boundary Spread Delta (Δ): {boundaryDelta} across {exploratoryClicks.toLocaleString()} exploratory clicks.</Text>
+        <Text style={[styles.calloutText, { marginTop: 2, fontFamily: CERTIFIED_PDF_FONT }]}>• Boundary Spread Delta (Δ): {boundaryDelta} across {exploratoryClicks.toLocaleString()} exploratory clicks.</Text>
       </View>
 
       <View style={[styles.calloutBox, { borderLeftWidth: 3, borderLeftColor: EXECUTIVE_COLOR_TOKENS.reallocation.border }]}>
@@ -103,7 +104,7 @@ export const Chapter3SearchTerms: React.FC<Chapter3Props> = ({
         <Text style={[styles.calloutText, { marginTop: 3 }]}>
           • Match-Type Dilution Index: {dilutionIndexText} (Budget Lost: {budgetLostText} across {dilutedQueriesCount} diluted queries, Avg Inflation: {avgInflationText}).
         </Text>
-        <Text style={[styles.calloutText, { marginTop: 2 }]}>
+        <Text style={[styles.calloutText, { marginTop: 2, fontFamily: CERTIFIED_PDF_FONT }]}>
           • Fragmented Long-Tail Aggregator: {longTail?.identified_root_tokens_count ?? 0} root tokens causing {formatCurrency(longTail?.total_long_tail_waste ?? 0, activeCurrency)} collective waste across {longTail?.total_long_tail_queries ?? 0} queries (≤ 2 clicks).
         </Text>
       </View>
@@ -132,10 +133,10 @@ export const Chapter3SearchTerms: React.FC<Chapter3Props> = ({
         </View>
       )}
 
-      {keywords.length > 0 && (
+      {negativeExclusionKeywords.length > 0 && (
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>Top Negative Exclusion Targets by Waste</Text>
-          <TopExclusionsTable keywords={keywords} currency={activeCurrency} limit={hijackedRows.length > 0 ? 5 : 8} showConfidence={true} />
+          <TopExclusionsTable keywords={negativeExclusionKeywords} currency={activeCurrency} limit={hijackedRows.length > 0 ? 5 : 8} showConfidence={true} />
         </View>
       )}
 

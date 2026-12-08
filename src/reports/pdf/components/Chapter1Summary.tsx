@@ -8,7 +8,7 @@ import React from 'react';
 import { Page, View, Text } from '@react-pdf/renderer';
 import { executivePdfStyles as styles, EXECUTIVE_COLOR_TOKENS } from '../styles.ts';
 import type { KPISummary, SieveMetricsMicros } from '../../../state/useSieveStore.ts';
-import { reconcilePdfSnapshot, type ReallocationModel } from '../../reallocation.ts';
+import { reconcilePdfSnapshot, type AccountBaseline, type ReallocationModel } from '../../reallocation.ts';
 import type { ExecutiveAnalytics } from '../../../utils/executiveAnalytics.ts';
 import { MetricCardsGrid } from './MetricCardsGrid.tsx';
 import { PdfFooter } from './PdfFooter.tsx';
@@ -24,6 +24,8 @@ export interface Chapter1Props {
   wastePercentage: number;
   metrics?: SieveMetricsMicros;
   currency?: SupportedCurrency;
+  accountBaseline?: AccountBaseline;
+  protectedConflictsCount?: number;
 }
 
 export const Chapter1Summary: React.FC<Chapter1Props> = ({
@@ -36,6 +38,8 @@ export const Chapter1Summary: React.FC<Chapter1Props> = ({
   wastePercentage,
   metrics,
   currency,
+  accountBaseline,
+  protectedConflictsCount,
 }) => {
   const activeCurrency: SupportedCurrency = normalizeCurrencySymbol(currency || '$');
   const reconciled = reconcilePdfSnapshot({
@@ -44,11 +48,13 @@ export const Chapter1Summary: React.FC<Chapter1Props> = ({
     currency: activeCurrency,
     kpi,
     metrics,
+    accountBaseline,
     wastePercentageFallback: wastePercentage,
   });
 
   const bayesianConfidence = Math.round((kpi.avgConfidence || 0) * 100);
   const protectedConversions = reconciled.analytics.safeListProtection.protectedConversions;
+  const lockCount = protectedConflictsCount ?? reconciled.protectedConflictsCount;
 
   return (
     <Page size="A4" style={styles.deckPage}>
@@ -81,10 +87,10 @@ export const Chapter1Summary: React.FC<Chapter1Props> = ({
             • Average Bayesian Confidence Score: {bayesianConfidence}% statistical significance across identified exclusion candidates.
           </Text>
           <Text style={[styles.calloutText, { marginTop: 3 }]}>
-            • Secured Safe-List Conversions: {protectedConversions.toLocaleString()} conversions protected from negative cannibalization across {kpi.collisionCount.toLocaleString()} collision safeguards ({kpi.exactLockedCount} exact locks).
+            • Secured Safe-List Conversions: {protectedConversions.toLocaleString()} conversions protected from negative cannibalization across {kpi.collisionCount.toLocaleString()} collision safeguards ({lockCount} Exact Locks).
           </Text>
           <Text style={[styles.calloutText, { marginTop: 3 }]}>
-            • Exact Match Bracket Isolation: {kpi.exactLockedCount} high-intent search terms locked to exact brackets to prevent broad match query interception.
+            • Exact Match Bracket Isolation: {lockCount} high-intent search terms locked to exact brackets to prevent broad match query interception.
           </Text>
           <Text style={[styles.calloutText, { marginTop: 3 }]}>
             • Account Spend Waterfall: {reconciled.analytics.spendWaterfall.formattedTotalSpend} Total Spend ({reconciled.securedPct}% Secured, {reconciled.exploratoryPct}% Exploratory, {reconciled.wastePct}% Waste Bleed).

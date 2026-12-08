@@ -121,3 +121,85 @@ describe('In-Memory Client-Side PDF Synthesis & Binary Verification', () => {
     }
   });
 });
+
+import { render, screen, cleanup } from '@testing-library/react';
+import { SpendWaterfallBar } from '../../src/components/kpi/SpendWaterfallBar.tsx';
+import { ExportDefModal } from '../../src/components/export/ExportDefModal.tsx';
+import { useSieveStore } from '../../src/state/useSieveStore.ts';
+
+describe('Forensic Econometric Audit Fixes (Issues 1, 2, 3, 4, 5)', () => {
+  test('Issue 1 -> Projected CPA computes ($5,335,509.90 - $797,439.07) / 127,880.91 = $35.49 and 3.27x ROAS', () => {
+    const model = calculateReallocationModel({
+      recoveredWaste: 797439.07,
+      marginalCPA: 50,
+      baselineSpend: 5335509.90,
+      baselineConversions: 126461.70,
+      baselineRevenue: 17238801.23,
+    });
+    assert.equal(model.incrementalConversions, 1419.21);
+    assert.equal(model.projectedConversions, 127880.91);
+    assert.equal(model.currentCPA.toFixed(2), '42.19');
+    assert.equal(model.currentROAS.toFixed(2), '3.23');
+    assert.equal(model.projectedCPA.toFixed(2), '35.49');
+    assert.equal(model.projectedROAS.toFixed(2), '3.27');
+
+    const zeroConv = calculateReallocationModel({
+      recoveredWaste: 500,
+      marginalCPA: 50,
+      baselineSpend: 1000,
+      baselineConversions: 0,
+      baselineRevenue: 0,
+    });
+    assert.equal(zeroConv.currentCPA, 0);
+    assert.equal(zeroConv.currentROAS, 0);
+    assert.ok(!Number.isNaN(zeroConv.projectedCPA) && !Number.isNaN(zeroConv.projectedROAS));
+  });
+
+  test('Issue 2, 3, 4 -> SpendWaterfallBar conserves total spend, matches store yield, and rejects converting queries', () => {
+    useSieveStore.getState().reset();
+    const keywords: PersistedNegativeKeyword[] = [
+      { id: 'c1', sha256Hash: 'c1', keyword: 'noise cancelling headphones comparison', matchType: 'broad', clicks: 2000, cost: 25000, conversions: 188.5, marginalWaste: 15575, confidenceScore: 0.99, hasCollision: true, createdAt: 1 },
+      { id: 'w1', sha256Hash: 'w1', keyword: 'free headphone repair pdf', matchType: 'broad', clicks: 400, cost: 797439.07 - 15575, conversions: 0, marginalWaste: 797439.07 - 15575, confidenceScore: 0.95, hasCollision: false, createdAt: 2 },
+      { id: 'e1', sha256Hash: 'e1', keyword: 'obscure headset blog', matchType: 'broad', clicks: 5, cost: 72611.87, conversions: 0, marginalWaste: 0, confidenceScore: 0.4, hasCollision: false, createdAt: 3 },
+      { id: 's1', sha256Hash: 's1', keyword: 'buy headphones', matchType: 'exact', clicks: 50000, cost: 4440458.96, conversions: 126273.2, marginalWaste: 0, confidenceScore: 0.99, hasCollision: true, createdAt: 4 },
+    ];
+    useSieveStore.getState().updateThresholds({ targetCPA: 50, minClicks: 10 });
+    useSieveStore.getState().setKeywords(keywords);
+
+    const summary = useSieveStore.getState().getSummaryMetrics();
+    assert.equal(
+      summary.securedSpendMicros + summary.exploratorySpendMicros + summary.wasteSpendMicros,
+      summary.totalSpendMicros,
+      'Spend waterfall must conserve totalSpendMicros exactly'
+    );
+
+    const exclusions = useSieveStore.getState().getTopExclusions(100);
+    assert.ok(exclusions.every((k) => (k.conversions ?? 0) === 0), 'Negative exclusions must only contain conversions === 0');
+
+    render(React.createElement(SpendWaterfallBar));
+    const yieldEl = screen.getByTestId('waterfall-reallocation-value');
+    assert.ok(
+      yieldEl.textContent?.includes(summary.incrementalConversions.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })),
+      `Waterfall footer (${yieldEl.textContent}) must match canonical incrementalConversions (${summary.incrementalConversions})`
+    );
+    cleanup();
+  });
+
+  test('Issue 5 -> ExportDefModal defaults to 4-column Google Ads Editor TSV and filters converting terms', () => {
+    useSieveStore.getState().reset();
+    const keywords: PersistedNegativeKeyword[] = [
+      { id: 'conv-1', sha256Hash: 'conv-1', keyword: 'noise cancelling headphones comparison', matchType: 'broad', clicks: 500, cost: 12000, conversions: 188.5, marginalWaste: 2500, confidenceScore: 0.99, hasCollision: true, createdAt: 1, firstSeenCampaign: 'Camp_Audio', scope: { campaign: 'Camp_Audio', adGroup: 'Headphones' } },
+      { id: 'neg-1', sha256Hash: 'neg-1', keyword: 'free download crack', matchType: 'broad', clicks: 120, cost: 420.5, conversions: 0, marginalWaste: 420.5, confidenceScore: 0.98, hasCollision: false, createdAt: 2, firstSeenCampaign: 'Camp_B2B', scope: { campaign: 'Camp_B2B', adGroup: 'Software' } },
+      { id: 'neg-2', sha256Hash: 'neg-2', keyword: 'cheap shoes', formattedRule: '[cheap shoes]', matchType: 'exact', platform: 1, clicks: 45, cost: 180.0, conversions: 0, marginalWaste: 180.0, confidenceScore: 0.95, hasCollision: true, collidingSafeTerms: ['buy cheap shoes'], createdAt: 3, firstSeenCampaign: 'Camp_Retail', scope: { campaign: 'Camp_Retail', adGroup: 'Footwear' } },
+    ];
+    useSieveStore.getState().setKeywords(keywords);
+
+    render(React.createElement(ExportDefModal, { isOpen: true, onClose: () => {} }));
+    const preview = document.body.textContent ?? '';
+    assert.ok(preview.includes('Campaign\tAd Group\tKeyword Text\tCriterion Type'), 'Default preview must use 4-column Google Ads Editor TSV header');
+    assert.ok(preview.includes('Negative Exact') && preview.includes('Negative Broad'), 'Default preview must emit Google Ads Editor Negative criterion types');
+    assert.ok(!preview.includes('noise cancelling headphones comparison'), 'Converting query must be excluded from ExportDefModal negative output');
+    assert.ok(screen.getByText(/sieve-google-ads-editor\.tsv/i), 'Primary download/preview label must reference sieve-google-ads-editor.tsv');
+    cleanup();
+  });
+});

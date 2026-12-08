@@ -10,10 +10,10 @@ import type { PersistedNegativeKeyword } from '../../workers/protocol.ts';
 import type { CurrencyMicros, QueryString, SafeListTerm } from '../../domain/types/index.ts';
 import { ConversionShieldEngine } from '../../domain/engines/shield_engine.ts';
 import {
-  generateGoogleAdsEditorTsv, generateAmazonBulkCsv, generatePlainTextRules,
-  validatePlatformConstraints, createGoogleAdsBlob, createAmazonBulkBlob, downloadPlatformExport,
+  generateAmazonBulkCsv, generatePlainTextRules, validatePlatformConstraints,
+  createGoogleAdsBlob, createAmazonBulkBlob, downloadPlatformExport,
 } from '../../formatters/platform_exporters.ts';
-import { copyToClipboard } from '../../formatters/clipboard.ts';
+import { copyToClipboard, formatGoogleAdsEditorTSV } from '../../formatters/clipboard.ts';
 import { generateGoogleAdsScript } from '../../formatters/scripts.ts';
 import { filterKeywordsByPresets } from '../../presets/dictionaries.ts';
 import { scrubKeywordList } from '../../crypto/pii_scrubber.ts';
@@ -33,8 +33,9 @@ export interface ExportDefModalProps {
 
 const stripDelims = (s: string): string => s.replace(/^\[(.*)\]$/, '$1').replace(/^"(.*)"$/, '$1').trim();
 
-export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose, keywords = [], safeListKeywords, children }) => {
+export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose, keywords, safeListKeywords, children }) => {
   const storeKeywords = useSieveStore((s) => s.keywords);
+  const inputKeywords = keywords ?? storeKeywords;
   const [selectedFormat, setSelectedFormat] = useState<ExportFormat>('google_editor');
   const [activePresets, setActivePresets] = useState<string[]>([]);
   const [isPiiScrubbed, setIsPiiScrubbed] = useState(true);
@@ -42,20 +43,12 @@ export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose,
   const [copyFeedback, setCopyFeedback] = useState('');
 
   const handleKeyDown = useCallback((e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); }, [onClose]);
-  useEffect(() => {
-    if (!isOpen) return;
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, handleKeyDown]);
-
-  const eligibleKeywords = useMemo(
-    () => (activePresets.length === 0 ? keywords : filterKeywordsByPresets(keywords, activePresets)),
-    [keywords, activePresets]
-  );
+  useEffect(() => { if (!isOpen) return; window.addEventListener('keydown', handleKeyDown); return () => window.removeEventListener('keydown', handleKeyDown); }, [isOpen, handleKeyDown]);
+  const eligibleKeywords = useMemo(() => (activePresets.length === 0 ? inputKeywords : filterKeywordsByPresets(inputKeywords, activePresets)), [inputKeywords, activePresets]);
 
   const { shieldedKeywords, exactLockedCount, suppressedCount } = useMemo(() => {
     const engine = new ConversionShieldEngine(), safeTerms: SafeListTerm[] = [];
-    for (const k of safeListKeywords ?? storeKeywords) {
+    for (const k of safeListKeywords ?? (keywords ? [...storeKeywords, ...keywords] : storeKeywords)) {
       if ((k.conversions ?? 0) > 0) safeTerms.push({ query: stripDelims(k.keyword) as QueryString, conversions: k.conversions!, securedRevenueMicros: 0n as CurrencyMicros, createdAtMs: k.createdAt || 0 });
     }
     for (const k of eligibleKeywords) {
@@ -65,15 +58,17 @@ export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose,
     let locked = 0, suppressed = 0;
     const out: PersistedNegativeKeyword[] = [];
     for (const kw of eligibleKeywords) {
+      if ((kw.conversions ?? 0) > 0) { suppressed++; continue; }
       const clean = stripDelims(kw.keyword), proposed = kw.matchType === 'exact' ? 'EXACT' : kw.matchType === 'phrase' ? 'PHRASE' : 'BROAD';
       const ev = engine.evaluateCollision(clean as QueryString, proposed);
       if (ev.verdict === 'SAFE_LIST_CONVERSION') { suppressed++; continue; }
       const isLocked = ev.verdict === 'EXACT_BRACKET_LOCK' || Boolean(kw.hasCollision);
       if (isLocked) locked++;
-      out.push(isLocked ? { ...kw, matchType: 'exact', formattedRule: `[${clean}]`, hasCollision: true, collidingSafeTerms: ev.conflictingSafeTerms.length > 0 ? [...ev.conflictingSafeTerms] : kw.collidingSafeTerms } : kw);
+      const scope = kw.scope ?? { campaign: kw.firstSeenCampaign || '', adGroup: kw.adGroupId };
+      out.push(isLocked ? { ...kw, scope, matchType: 'exact', formattedRule: `[${clean}]`, hasCollision: true, collidingSafeTerms: ev.conflictingSafeTerms.length > 0 ? [...ev.conflictingSafeTerms] : kw.collidingSafeTerms } : { ...kw, scope });
     }
     return { shieldedKeywords: out, exactLockedCount: locked, suppressedCount: suppressed };
-  }, [eligibleKeywords, safeListKeywords, storeKeywords]);
+  }, [eligibleKeywords, safeListKeywords, storeKeywords, keywords]);
 
   const { scrubbedKeywords, piiStats } = useMemo(() => {
     if (!isPiiScrubbed) return { scrubbedKeywords: shieldedKeywords, piiStats: null };
@@ -83,7 +78,7 @@ export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose,
 
   const validation = useMemo(() => validatePlatformConstraints(scrubbedKeywords), [scrubbedKeywords]);
   const exportPayload = useMemo(() => {
-    if (selectedFormat === 'google_editor') return generateGoogleAdsEditorTsv(scrubbedKeywords);
+    if (selectedFormat === 'google_editor') return formatGoogleAdsEditorTSV(scrubbedKeywords);
     if (selectedFormat === 'amazon_csv') return generateAmazonBulkCsv(scrubbedKeywords);
     if (selectedFormat === 'google_script') return generateGoogleAdsScript(scrubbedKeywords);
     return generatePlainTextRules(scrubbedKeywords);
@@ -93,9 +88,9 @@ export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose,
     return lines.length > 500 ? `${lines.slice(0, 500).join('\n')}\n... [Showing preview of first 500 of ${scrubbedKeywords.length} rules. Full dataset included in Copy and Download]` : exportPayload;
   }, [exportPayload, scrubbedKeywords.length]);
 
-  const handleCopy = async () => {
-    if (await copyToClipboard(exportPayload)) { setIsCopied(true); setCopyFeedback(`Copied ${scrubbedKeywords.length} rules!`); setTimeout(() => { setIsCopied(false); setCopyFeedback(''); }, 2000); }
-  };
+  const activeFileName = selectedFormat === 'google_editor' ? 'sieve-google-ads-editor.tsv' : selectedFormat === 'amazon_csv' ? 'sieve-amazon-ppc-negatives.csv' : selectedFormat === 'google_script' ? 'sieve-google-ads-script.js' : 'sieve-negative-keywords.txt';
+  const handleCopy = async () => { if (await copyToClipboard(exportPayload)) { setIsCopied(true); setCopyFeedback(`Copied ${scrubbedKeywords.length} rules!`); setTimeout(() => { setIsCopied(false); setCopyFeedback(''); }, 2000); } };
+  const handleQuickTxtCopy = async () => { if (await copyToClipboard(generatePlainTextRules(scrubbedKeywords))) { setCopyFeedback('Copied .txt rules!'); setTimeout(() => setCopyFeedback(''), 2000); } };
   const handleDownload = () => {
     const targets: Record<ExportFormat, { blob: () => Blob; name: string }> = {
       google_editor: { blob: () => createGoogleAdsBlob(exportPayload), name: 'sieve-google-ads-editor.tsv' },
@@ -134,8 +129,9 @@ export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose,
             <div className="flex items-center justify-between px-6 py-4 border-t border-zinc-800 bg-zinc-950/60 shrink-0">
               <div className="text-xs text-emerald-400 font-mono">{copyFeedback}</div>
               <div className="flex items-center gap-3">
+                <button type="button" onClick={handleQuickTxtCopy} className="px-3 py-2 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-200 border border-zinc-800 hover:border-zinc-700 transition-colors">Quick Copy .txt</button>
                 <button type="button" onClick={handleCopy} className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white active:scale-[0.98] outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 transition-colors">{isCopied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}{isCopied ? 'Copied Payload' : 'Copy to Clipboard'}</button>
-                <button type="button" onClick={handleDownload} className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 active:scale-[0.98] outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 transition-colors"><Download className="w-4 h-4" />Download File</button>
+                <button type="button" onClick={handleDownload} className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 active:scale-[0.98] outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 transition-colors"><Download className="w-4 h-4" />Download {activeFileName}</button>
               </div>
             </div>
           </>
