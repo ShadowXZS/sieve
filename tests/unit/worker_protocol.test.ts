@@ -1,258 +1,113 @@
+/**
+ * Worker Protocol Transferable Integrity & Worker Pool Concurrency Tests
+ */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  PlatformSchema,
-  getTransferables,
-} from '../../src/workers/protocol.ts';
-import type {
-  WorkerCommand,
-  WorkerResponse,
-} from '../../src/workers/protocol.ts';
+import { getTransferables, type WorkerCommand } from '../../src/workers/protocol.ts';
 import { SieveWorkerPool } from '../../src/workers/worker_pool.ts';
 
-test('Worker Protocol & Transferable ArrayBuffer Integrity: Buffer detachment post-dispatch', async () => {
-  // 1. Create a 4MB binary payload simulating a search query report chunk
-  const payloadSize = 4 * 1024 * 1024; // 4MB
+test('getTransferables + MessageChannel dispatch -> detaches 4MB ArrayBuffer on sender and delivers intact payload', async () => {
+  const payloadSize = 4 * 1024 * 1024;
   const buffer = new ArrayBuffer(payloadSize);
-  const view = new Uint8Array(buffer);
-  for (let i = 0; i < 100; i++) {
-    view[i] = i & 0xff;
-  }
+  new Uint8Array(buffer).set(Array.from({ length: 100 }, (_, i) => i & 0xff));
 
-  assert.strictEqual(buffer.byteLength, payloadSize, 'Buffer must initially have full byteLength');
-
-  const command: WorkerCommand = {
-    type: 'INGEST_CSV_CHUNK',
-    requestId: 'req-transfer-test-1',
-    chunkBuffer: buffer,
-    isFinal: true,
-  };
-
-  // Extract transferables
+  const command: WorkerCommand = { type: 'INGEST_CSV_CHUNK', requestId: 'req-transfer-test-1', chunkBuffer: buffer, isFinal: true };
   const transferables = getTransferables(command);
-  assert.strictEqual(transferables.length, 1, 'Should identify chunkBuffer as transferable');
-  assert.strictEqual(transferables[0], buffer, 'Transferable must be the exact buffer instance');
+  assert.strictEqual(transferables[0], buffer, 'getTransferables must extract chunkBuffer');
 
-  // Simulate worker message dispatch with transferable detachment
-  // Using node:worker_threads MessageChannel to verify real detachment semantics
   const { MessageChannel } = await import('node:worker_threads');
   const { port1, port2 } = new MessageChannel();
-
   try {
-    const receivedPromise = new Promise<{ buf: ArrayBuffer }>((resolve) => {
-      port2.once('message', (msg) => resolve(msg));
-    });
-
+    const receivedPromise = new Promise<{ buf: ArrayBuffer }>((resolve) => port2.once('message', resolve));
     port1.postMessage({ buf: command.chunkBuffer }, [command.chunkBuffer]);
-
-    // Detachment verification: Buffer in main thread must have byteLength == 0 immediately post-transfer
-    assert.strictEqual(
-      buffer.byteLength,
-      0,
-      'Transferable ArrayBuffer must be completely detached from main thread post-dispatch'
-    );
-
-    const received = await receivedPromise;
-    assert.strictEqual(
-      received.buf.byteLength,
-      payloadSize,
-      'Transferred ArrayBuffer must retain full byteLength on receiving thread'
-    );
+    assert.strictEqual(buffer.byteLength, 0, 'Sender ArrayBuffer must detach immediately post-transfer');
+    assert.strictEqual((await receivedPromise).buf.byteLength, payloadSize, 'Receiver must obtain full 4MB payload');
   } finally {
     port1.close();
     port2.close();
   }
 });
 
-test('Worker Pool: Hardware concurrency sizing, round-robin dispatch, and queuing', async () => {
-  // Hardware concurrency limit testing (e.g. pool of 4 workers)
+test('SieveWorkerPool concurrent dispatch across 4 workers -> balances 12 tasks round-robin and drains queue', async () => {
   const poolSize = 4;
   const pool = new SieveWorkerPool({ concurrency: poolSize });
-
-  assert.strictEqual(pool.concurrency, poolSize, 'Pool must configure specified concurrency');
-  assert.strictEqual(pool.activeWorkersCount, poolSize, 'Pool must initialize all worker instances');
-  assert.strictEqual(pool.busyWorkersCount, 0, 'No workers should initially be marked busy');
+  assert.deepEqual({ c: pool.concurrency, a: pool.activeWorkersCount, b: pool.busyWorkersCount }, { c: 4, a: 4, b: 0 }, 'Pool must initialize 4 idle workers');
 
   try {
-    // Dispatch 12 concurrent ingestion tasks across 4 workers
-    const taskCount = 12;
     const sampleCsv = 'Search keyword,Clicks,Cost,Conversions\n"shoes",10,"20.00",2\n';
-    const enc = new TextEncoder();
-
-    const taskPromises: Promise<any>[] = [];
-    const executionWorkerIds: number[] = [];
-
-    for (let i = 0; i < taskCount; i++) {
-      const csvBytes = enc.encode(sampleCsv);
-      const chunkBuf = csvBytes.buffer.slice(0); // isolated copy
-
-      taskPromises.push(
-        pool.executeIngestion(`task-${i}`, chunkBuf, true).then((res) => {
-          executionWorkerIds.push(res.workerId);
-          return res;
+    const workerIds: number[] = [];
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        pool.executeIngestion(`task-${i}`, new TextEncoder().encode(sampleCsv).buffer.slice(0), true).then((r) => {
+          workerIds.push(r.workerId);
+          return r;
         })
-      );
-    }
-
-    const results = await Promise.all(taskPromises);
-
-    assert.strictEqual(results.length, taskCount, 'All 12 queued tasks must complete successfully');
-    for (const res of results) {
-      assert.strictEqual(res.statusCode, 0, 'Every ingestion task must succeed with status code 0');
-    }
-
-    // Verify round-robin load distribution across all 4 worker threads
-    const countsPerWorker = new Map<number, number>();
-    for (const id of executionWorkerIds) {
-      countsPerWorker.set(id, (countsPerWorker.get(id) || 0) + 1);
-    }
-
-    assert.strictEqual(
-      countsPerWorker.size,
-      poolSize,
-      'All workers in pool must participate in execution'
+      )
     );
-    for (const [id, count] of countsPerWorker.entries()) {
-      assert.ok(
-        count >= 2,
-        `Worker ${id} handled ${count} tasks, verifying balanced round-robin distribution`
-      );
-    }
+    assert.ok(results.every((r) => r.statusCode === 0), 'All 12 concurrent tasks must succeed');
 
-    // Verify queue drains to 0 and all workers return to idle state
-    assert.strictEqual(pool.queueDepth, 0, 'Worker pool queue depth must be zero after completion');
-    assert.strictEqual(pool.busyWorkersCount, 0, 'All workers must return to idle state');
+    const counts = new Map<number, number>();
+    for (const id of workerIds) counts.set(id, (counts.get(id) || 0) + 1);
+    assert.strictEqual(counts.size, poolSize, 'All 4 workers must share round-robin execution');
+    assert.ok(Array.from(counts.values()).every((n) => n >= 2), 'Each worker must receive balanced load');
+    assert.deepEqual({ q: pool.queueDepth, b: pool.busyWorkersCount }, { q: 0, b: 0 }, 'Queue and busy count must return to 0');
   } finally {
     await pool.terminate();
   }
 });
 
-test('Worker Error Boundary: Graceful handling of invalid schemas and corrupted binary payloads', async () => {
+test('SieveWorkerPool on corrupted binary chunk -> emits PARSE_ERROR/INVALID_SCHEMA and recovers for valid CSV', async () => {
   const pool = new SieveWorkerPool({ concurrency: 2 });
-
   try {
-    // 1. Corrupted / unparseable binary buffer
-    const corruptedBuffer = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03]).buffer;
-
-    let caughtError: Error | null = null;
+    let caught: Error | null = null;
     try {
-      await pool.executeIngestion('corrupt-task-1', corruptedBuffer, true);
-    } catch (err: any) {
-      caughtError = err;
+      await pool.executeIngestion('corrupt-task-1', new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03]).buffer, true);
+    } catch (err: unknown) {
+      caught = err as Error;
     }
+    assert.ok(caught && (caught.message.includes('PARSE_ERROR') || caught.message.includes('INVALID_SCHEMA')), 'Corrupted payload must emit typed parse/schema error');
 
-    // Error boundary must reject with structured, typed error event rather than hanging
-    assert.ok(caughtError !== null, 'Corrupted binary block must trigger worker error');
-    assert.ok(
-      caughtError.message.includes('PARSE_ERROR') || caughtError.message.includes('INVALID_SCHEMA'),
-      `Error message must indicate schema or parse failure: ${caughtError.message}`
-    );
-
-    // 2. Pool must remain healthy and operational after an individual worker error
-    const validCsv = 'Search keyword,Clicks,Cost,Conversions\n"running shoes",15,"30.00",3\n';
-    const validBuffer = new TextEncoder().encode(validCsv).buffer.slice(0);
-
-    const recoveryResult = await pool.executeIngestion('recovery-task-2', validBuffer, true);
-    assert.strictEqual(
-      recoveryResult.statusCode,
-      0,
-      'Pool must remain fully functional and recover after error event'
-    );
+    const recovery = await pool.executeIngestion('recovery-task-2', new TextEncoder().encode('Search keyword,Clicks,Cost,Conversions\n"running shoes",15,"30.00",3\n').buffer.slice(0), true);
+    assert.strictEqual(recovery.statusCode, 0, 'Pool must process subsequent valid CSV after error');
   } finally {
     await pool.terminate();
   }
 });
 
-test('Worker Lifecycle & Termination: WebAssembly instance cleanup prevents background thread leaks', async () => {
+test('SieveWorkerPool terminate -> cleans up all workers and rejects post-termination execution', async () => {
   const pool = new SieveWorkerPool({ concurrency: 3 });
-
-  // Warm up workers with a task
-  const testCsv = 'Search keyword,Clicks,Cost,Conversions\n"sneakers",5,"10.00",1\n';
-  const buf = new TextEncoder().encode(testCsv).buffer.slice(0);
+  const buf = new TextEncoder().encode('Search keyword,Clicks,Cost,Conversions\n"sneakers",5,"10.00",1\n').buffer.slice(0);
   await pool.executeIngestion('warmup-task', buf, true);
+  assert.strictEqual(pool.activeWorkersCount, 3, 'All 3 workers must be active before termination');
 
-  assert.strictEqual(pool.activeWorkersCount, 3, 'All 3 workers active');
-
-  // Terminate pool
   await pool.terminate();
-
-  assert.strictEqual(pool.activeWorkersCount, 0, 'No active workers remain post-termination');
-  assert.strictEqual(pool.busyWorkersCount, 0, 'No busy workers post-termination');
-
-  // Further executions must immediately reject
-  const postTermBuf = new TextEncoder().encode(testCsv).buffer.slice(0);
-  await assert.rejects(
-    pool.executeIngestion('post-term-task', postTermBuf, true),
-    /terminated/,
-    'Executing on terminated pool must reject'
-  );
+  assert.deepEqual({ a: pool.activeWorkersCount, b: pool.busyWorkersCount }, { a: 0, b: 0 }, 'Worker counts must zero after terminate()');
+  await assert.rejects(pool.executeIngestion('post-term-task', new TextEncoder().encode('a,b\n1,2\n').buffer.slice(0), true), /terminated/, 'Terminated pool must reject new tasks');
 });
 
-test('Quality Audit: Mock 100MB data ingestion via worker pool with zero-copy buffer detachment', async () => {
+test('SieveWorkerPool 100MB 4-chunk ingestion -> detaches all buffers immediately without blocking main event loop', async () => {
   const pool = new SieveWorkerPool({ concurrency: 4 });
-
   try {
-    // Generate 100MB of synthetic CSV data split into 4 concurrent chunks of 25MB each
-    const chunkSize = 25 * 1024 * 1024; // 25 MB
-    const totalChunks = 4;
-    const header = 'Search keyword,Clicks,Cost,Conversions\n';
-    const row = '"nike air zoom pegasus running shoe 2026",10,"25.00",1\n';
+    const chunkSize = 25 * 1024 * 1024;
     const enc = new TextEncoder();
-    const rowBytes = enc.encode(row);
-    const headerBytes = enc.encode(header);
-
-    const chunkBuffers: ArrayBuffer[] = [];
-    for (let c = 0; c < totalChunks; c++) {
+    const headerBytes = enc.encode('Search keyword,Clicks,Cost,Conversions\n');
+    const rowBytes = enc.encode('"nike air zoom pegasus running shoe 2026",10,"25.00",1\n');
+    const chunkBuffers = Array.from({ length: 4 }, () => {
       const u8 = new Uint8Array(chunkSize);
       u8.set(headerBytes, 0);
-      let offset = headerBytes.length;
-      while (offset + rowBytes.length <= chunkSize) {
-        u8.set(rowBytes, offset);
-        offset += rowBytes.length;
-      }
-      chunkBuffers.push(u8.buffer);
-    }
+      let off = headerBytes.length;
+      while (off + rowBytes.length <= chunkSize) { u8.set(rowBytes, off); off += rowBytes.length; }
+      return u8.buffer;
+    });
 
-    const start = performance.now();
-
-    // Verify buffer lengths before dispatch
-    for (const b of chunkBuffers) {
-      assert.strictEqual(b.byteLength, chunkSize, 'Buffer must be intact before dispatch');
-    }
-
-    // Measure event loop responsiveness while worker pool executes
     let tickCount = 0;
-    const tickInterval = setInterval(() => {
-      tickCount++;
-    }, 10);
+    const tickInterval = setInterval(() => { tickCount++; }, 10);
+    const promises = chunkBuffers.map((buf, idx) => pool.executeIngestion(`100mb-chunk-${idx}`, buf, idx === 3));
+    for (const b of chunkBuffers) assert.strictEqual(b.byteLength, 0, 'All 25MB buffers must detach on dispatch');
 
-    const ingestPromises = chunkBuffers.map((buf, idx) =>
-      pool.executeIngestion(`100mb-chunk-${idx}`, buf, idx === totalChunks - 1)
-    );
-
-    // Verify immediate detachment of all 4 buffers
-    for (const b of chunkBuffers) {
-      assert.strictEqual(
-        b.byteLength,
-        0,
-        'ArrayBuffer must be detached immediately upon dispatch to worker pool'
-      );
-    }
-
-    const results = await Promise.all(ingestPromises);
+    const results = await Promise.all(promises);
     clearInterval(tickInterval);
-    const totalDuration = performance.now() - start;
-
-    console.log(
-      `Ingested 100MB across ${totalChunks} workers in ${totalDuration.toFixed(2)}ms (Main thread ticks: ${tickCount})`
-    );
-
-    for (const res of results) {
-      assert.strictEqual(res.statusCode, 0, 'Each 25MB chunk must complete with status 0');
-    }
-
-    // Verify main thread was not blocked (ticks should have run during ingestion)
-    assert.ok(tickCount >= 1, 'Main thread event loop remained responsive during 100MB ingestion');
+    assert.ok(results.every((r) => r.statusCode === 0) && tickCount >= 1, 'All 4 chunks must succeed without blocking main thread ticks');
   } finally {
     await pool.terminate();
   }

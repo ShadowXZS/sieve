@@ -31,7 +31,7 @@ function createRule(overrides: Partial<NegativeExclusionRule> = {}): NegativeExc
   };
 }
 
-test('Red Test 1: generateGoogleAdsEditorTsv() outputs valid TSV with standard headers and match syntax', () => {
+test('generateGoogleAdsEditorTsv with mixed match types and bracket lock -> emits TSV with exact criterion syntax', () => {
   const rules = [
     createRule({ candidateTerm: 'exact keyword' as QueryString, recommendedMatchType: 'EXACT', campaignId: 'Alpha_Campaign' as CampaignId, adGroupId: 'Main_AdGroup' as AdGroupId }),
     createRule({ candidateTerm: 'phrase keyword' as QueryString, recommendedMatchType: 'PHRASE', campaignId: 'Beta_Campaign' as CampaignId }),
@@ -39,95 +39,86 @@ test('Red Test 1: generateGoogleAdsEditorTsv() outputs valid TSV with standard h
     createRule({ candidateTerm: 'colliding keyword' as QueryString, recommendedMatchType: 'BROAD', verdict: 'EXACT_BRACKET_LOCK', campaignId: 'Gamma_Campaign' as CampaignId }),
   ];
 
-  const tsv = generateGoogleAdsEditorTsv(rules);
-  const lines = tsv.split('\n');
-
-  assert.strictEqual(lines[0], 'Campaign\tAd Group\tKeyword\tCriterion Type');
-  assert.strictEqual(lines[1], 'Alpha_Campaign\tMain_AdGroup\t[exact keyword]\tExact');
-  assert.strictEqual(lines[2], 'Beta_Campaign\t\t"phrase keyword"\tPhrase');
-  assert.strictEqual(lines[3], '\t\tbroad keyword\tBroad');
-  assert.strictEqual(lines[4], 'Gamma_Campaign\t\t[colliding keyword]\tExact');
+  const lines = generateGoogleAdsEditorTsv(rules).split('\n');
+  assert.deepEqual(
+    lines,
+    [
+      'Campaign\tAd Group\tKeyword\tCriterion Type',
+      'Alpha_Campaign\tMain_AdGroup\t[exact keyword]\tExact',
+      'Beta_Campaign\t\t"phrase keyword"\tPhrase',
+      '\t\tbroad keyword\tBroad',
+      'Gamma_Campaign\t\t[colliding keyword]\tExact',
+    ],
+    'Google Ads Editor TSV must format Exact/Phrase/Broad and force bracket-locked collisions to Exact'
+  );
 });
 
-test('Red Test 2: generateAmazonBulkCsv() converts Broad match to Negative Phrase or Exact', () => {
+test('generateAmazonBulkCsv with Broad/Phrase/Exact rules -> maps Broad fallback and escapes CSV commas', () => {
   const rules = [
     createRule({ candidateTerm: 'broad, with comma' as QueryString, recommendedMatchType: 'BROAD', targetLevel: 'CAMPAIGN', campaignId: 'SP_Campaign_01' as CampaignId }),
     createRule({ candidateTerm: 'phrase candidate' as QueryString, recommendedMatchType: 'PHRASE', targetLevel: 'AD_GROUP', campaignId: 'SP_Campaign_01' as CampaignId, adGroupId: 'SP_AdGroup_01' as AdGroupId }),
     createRule({ candidateTerm: 'exact candidate' as QueryString, recommendedMatchType: 'EXACT', targetLevel: 'CAMPAIGN', campaignId: 'SP_Campaign_02' as CampaignId }),
   ];
 
-  const defaultCsv = generateAmazonBulkCsv(rules);
-  const defaultLines = defaultCsv.split('\n');
-
-  assert.strictEqual(defaultLines[0], 'Record Type,Campaign ID,Ad Group ID,Keyword or Product Targeting,Match Type');
-  assert.strictEqual(defaultLines[1], 'Campaign Negative Keyword,SP_Campaign_01,,"broad, with comma",Negative Phrase');
-  assert.strictEqual(defaultLines[2], 'Negative Keyword,SP_Campaign_01,SP_AdGroup_01,phrase candidate,Negative Phrase');
-  assert.strictEqual(defaultLines[3], 'Campaign Negative Keyword,SP_Campaign_02,,exact candidate,Negative Exact');
-
+  const defaultLines = generateAmazonBulkCsv(rules).split('\n');
+  assert.deepEqual(
+    defaultLines,
+    [
+      'Record Type,Campaign ID,Ad Group ID,Keyword or Product Targeting,Match Type',
+      'Campaign Negative Keyword,SP_Campaign_01,,"broad, with comma",Negative Phrase',
+      'Negative Keyword,SP_Campaign_01,SP_AdGroup_01,phrase candidate,Negative Phrase',
+      'Campaign Negative Keyword,SP_Campaign_02,,exact candidate,Negative Exact',
+    ],
+    'Amazon bulk CSV must escape commas and default Broad to Negative Phrase'
+  );
   const exactCsv = generateAmazonBulkCsv(rules, { fallbackBroadMatchType: 'Negative Exact' });
-  assert.strictEqual(exactCsv.split('\n')[1], 'Campaign Negative Keyword,SP_Campaign_01,,"broad, with comma",Negative Exact');
+  assert.strictEqual(exactCsv.split('\n')[1], 'Campaign Negative Keyword,SP_Campaign_01,,"broad, with comma",Negative Exact', 'Custom Broad fallback must emit Negative Exact');
 });
 
-test('Red Test 3: validatePlatformConstraints() flags terms exceeding 80 characters with LENGTH_EXCEEDED', () => {
-  const validRule = createRule({ candidateTerm: 'short valid term' as QueryString });
-  const excessiveTerm = 'a'.repeat(81) as QueryString;
-  const invalidRule = createRule({ candidateTerm: excessiveTerm });
+test('validatePlatformConstraints with term > 80 characters -> emits LENGTH_EXCEEDED error', () => {
+  const validResult = validatePlatformConstraints([createRule({ candidateTerm: 'short valid term' as QueryString })]);
+  assert.ok(validResult.isValid && !validResult.hasLengthExceeded, 'Short term must pass length validation');
 
-  const validResult = validatePlatformConstraints([validRule]);
-  assert.strictEqual(validResult.isValid, true);
-  assert.strictEqual(validResult.hasLengthExceeded, false);
-
-  const invalidResult = validatePlatformConstraints([invalidRule]);
-  assert.strictEqual(invalidResult.isValid, false);
-  assert.strictEqual(invalidResult.hasLengthExceeded, true);
-
-  const lengthIssue = invalidResult.issues.find((i) => i.code === 'LENGTH_EXCEEDED');
-  assert.ok(lengthIssue, 'Must emit an issue with code LENGTH_EXCEEDED');
-  assert.strictEqual(lengthIssue.severity, 'error');
+  const invalidResult = validatePlatformConstraints([createRule({ candidateTerm: 'a'.repeat(81) as QueryString })]);
+  assert.ok(!invalidResult.isValid && invalidResult.hasLengthExceeded, '81-character term must fail length validation');
+  const issue = invalidResult.issues.find((i) => i.code === 'LENGTH_EXCEEDED');
+  assert.strictEqual(issue?.severity, 'error', 'LENGTH_EXCEEDED issue must carry error severity');
 });
 
-test('Red Test 4: validatePlatformConstraints() asserts capacity warning for lists > 5,000 (Account) or > 10,000 (Campaign)', () => {
-  const accountRules = Array.from({ length: 5001 }, (_, i) =>
-    createRule({ candidateTerm: `neg_term_${i}` as QueryString, targetLevel: 'ACCOUNT' })
-  );
-  const accountResult = validatePlatformConstraints(accountRules, { targetLevel: 'ACCOUNT' });
-  assert.strictEqual(accountResult.hasCapacityExceeded, true);
-  assert.ok(accountResult.issues.some((i) => i.code === 'CAPACITY_EXCEEDED_ACCOUNT'));
+for (const tc of [
+  { level: 'ACCOUNT' as const, count: 5001, expectedCode: 'CAPACITY_EXCEEDED_ACCOUNT' },
+  { level: 'CAMPAIGN' as const, count: 10001, expectedCode: 'CAPACITY_EXCEEDED_CAMPAIGN' },
+]) {
+  test(`validatePlatformConstraints with ${tc.count} ${tc.level} rules -> emits ${tc.expectedCode}`, () => {
+    const rules = Array.from({ length: tc.count }, (_, i) =>
+      createRule({ candidateTerm: `neg_term_${i}` as QueryString, targetLevel: tc.level })
+    );
+    const result = validatePlatformConstraints(rules, { targetLevel: tc.level });
+    assert.strictEqual(result.hasCapacityExceeded, true, `${tc.level} list exceeding limit must set hasCapacityExceeded`);
+    assert.ok(result.issues.some((i) => i.code === tc.expectedCode), `Issues must include ${tc.expectedCode}`);
+  });
+}
 
-  const campaignRules = Array.from({ length: 10001 }, (_, i) =>
-    createRule({ candidateTerm: `neg_term_${i}` as QueryString, targetLevel: 'CAMPAIGN' })
-  );
-  const campaignResult = validatePlatformConstraints(campaignRules, { targetLevel: 'CAMPAIGN' });
-  assert.strictEqual(campaignResult.hasCapacityExceeded, true);
-  assert.ok(campaignResult.issues.some((i) => i.code === 'CAPACITY_EXCEEDED_CAMPAIGN'));
-});
-
-test('Zero Transmission & Blob Generation: in-memory downloadable Blobs with correct MIME types and URL cleanup', () => {
+test('createGoogleAdsBlob, createAmazonBulkBlob, and downloadPlatformExport -> build typed Blobs and revoke object URL', () => {
   if (typeof document === 'undefined') {
     (globalThis as unknown as { document: unknown }).document = {
       createElement: () => ({ click: () => {}, href: '', download: '' }),
       body: { appendChild: () => {}, removeChild: () => {} },
     };
   }
-
   const rules = [createRule({ candidateTerm: 'sample rule' as QueryString })];
-  const tsv = generateGoogleAdsEditorTsv(rules);
-  const csv = generateAmazonBulkCsv(rules);
+  const tsvBlob = createGoogleAdsBlob(generateGoogleAdsEditorTsv(rules));
+  const csvBlob = createAmazonBulkBlob(generateAmazonBulkCsv(rules));
 
-  const tsvBlob = createGoogleAdsBlob(tsv);
-  assert.ok(tsvBlob instanceof Blob);
-  assert.strictEqual(tsvBlob.type, 'text/tab-separated-values;charset=utf-8');
-
-  const csvBlob = createAmazonBulkBlob(csv);
-  assert.ok(csvBlob instanceof Blob);
-  assert.strictEqual(csvBlob.type, 'text/csv;charset=utf-8');
+  assert.strictEqual(tsvBlob.type, 'text/tab-separated-values;charset=utf-8', 'Google Ads Blob must carry TSV MIME type');
+  assert.strictEqual(csvBlob.type, 'text/csv;charset=utf-8', 'Amazon Blob must carry CSV MIME type');
 
   let revokedUrl = '';
   const originalRevoke = URL.revokeObjectURL;
   URL.revokeObjectURL = (url: string) => { revokedUrl = url; };
   try {
     downloadPlatformExport(csvBlob, 'test.csv');
-    assert.ok(revokedUrl.startsWith('blob:'), 'Must revoke object URL after download to prevent memory leaks');
+    assert.ok(revokedUrl.startsWith('blob:'), 'Download helper must revoke object URL to avoid memory leaks');
   } finally {
     URL.revokeObjectURL = originalRevoke;
   }

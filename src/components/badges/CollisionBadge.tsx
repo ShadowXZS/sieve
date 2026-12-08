@@ -59,7 +59,7 @@ export const CollisionBadge: React.FC<CollisionBadgeProps> = ({ keyword, classNa
             <ShieldAlert className="w-3.5 h-3.5" />
             Impacted Converting Queries:
           </div>
-          <p className="text-zinc-400 text-[11px] mb-2 leading-relaxed">
+          <p className="text-zinc-400 text-xs mb-2 leading-relaxed">
             Broad match would cannibalize high-converting search volume. Locked to exact brackets{' '}
             <code className="text-amber-300 font-mono">[{keyword.keyword}]</code>.
           </p>
@@ -68,7 +68,7 @@ export const CollisionBadge: React.FC<CollisionBadgeProps> = ({ keyword, classNa
               {collidingTerms.map((term, idx) => (
                 <li
                   key={idx}
-                  className="flex items-center gap-1.5 text-zinc-200 font-mono text-[11px] bg-zinc-950/80 px-2 py-1 rounded border border-zinc-800"
+                  className="flex items-center gap-1.5 text-zinc-200 font-mono text-xs bg-zinc-950/80 px-2 py-1 rounded border border-zinc-800"
                 >
                   <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
                   <span className="truncate">{term}</span>

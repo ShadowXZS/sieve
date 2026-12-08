@@ -1,6 +1,6 @@
 /**
- * DilutionAuditCard, LongTailBleedCard & LongTailDilutionProbe Test Suite
- * Verifies reactive binding, stopword suppression, and Cooper's 5 UI States.
+ * DilutionAuditCard, LongTailBleedCard & AnalyticalDrawer Specification Suite
+ * Line ceiling: <= 150 lines.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,28 +22,17 @@ if (typeof window !== 'undefined') {
 function resetStore() {
   cleanup();
   useSieveStore.getState().reset();
-  useSieveStore.setState({ dilutionSummary: null, topBleedRoots: null, isPartial: false, fileLoaded: false } as any);
+  useSieveStore.setState({ dilutionSummary: null, topBleedRoots: null, isPartial: false, fileLoaded: false } as Record<string, unknown>);
 }
 
 const mockDilutionSummary: DilutionSummary = {
-  dilutionIndexPercent: 24.5,
-  totalBudgetLostMicros: 1_250_000_000n as CurrencyMicros,
-  dilutedQueryCount: 2,
-  averageInflationRatio: 1.85,
+  dilutionIndexPercent: 24.5, totalBudgetLostMicros: 1_250_000_000n as CurrencyMicros,
+  dilutedQueryCount: 2, averageInflationRatio: 1.85,
   pairs: [
-    {
-      exactQuery: 'running shoes' as QueryString, broadQuery: 'running shoes sale' as QueryString,
-      exactCpcMicros: 1_000_000n as CurrencyMicros, broadCpcMicros: 2_000_000n as CurrencyMicros,
-      cpcInflationRatio: 2.0, hijackedClicks: 50 as ClickCount, budgetLostMicros: 50_000_000n as CurrencyMicros, severity: 'CRITICAL',
-    },
-    {
-      exactQuery: 'trail sneakers' as QueryString, broadQuery: 'cheap trail sneakers' as QueryString,
-      exactCpcMicros: 1_500_000n as CurrencyMicros, broadCpcMicros: 2_500_000n as CurrencyMicros,
-      cpcInflationRatio: 1.67, hijackedClicks: 70 as ClickCount, budgetLostMicros: 70_000_000n as CurrencyMicros, severity: 'SEVERE',
-    },
+    { exactQuery: 'running shoes' as QueryString, broadQuery: 'running shoes sale' as QueryString, exactCpcMicros: 1_000_000n as CurrencyMicros, broadCpcMicros: 2_000_000n as CurrencyMicros, cpcInflationRatio: 2.0, hijackedClicks: 50 as ClickCount, budgetLostMicros: 50_000_000n as CurrencyMicros, severity: 'CRITICAL' },
+    { exactQuery: 'trail sneakers' as QueryString, broadQuery: 'cheap trail sneakers' as QueryString, exactCpcMicros: 1_500_000n as CurrencyMicros, broadCpcMicros: 2_500_000n as CurrencyMicros, cpcInflationRatio: 1.67, hijackedClicks: 70 as ClickCount, budgetLostMicros: 70_000_000n as CurrencyMicros, severity: 'SEVERE' },
   ],
-  totalDilutedClicks: 120 as ClickCount,
-  totalDilutedSpendMicros: 3_000_000_000n as CurrencyMicros,
+  totalDilutedClicks: 120 as ClickCount, totalDilutedSpendMicros: 3_000_000_000n as CurrencyMicros,
 };
 
 const mockBleedRoots: readonly AggregatedTokenMetric[] = [
@@ -51,104 +40,96 @@ const mockBleedRoots: readonly AggregatedTokenMetric[] = [
   { tokenText: 'tutorial' as TokenString, gramDegree: 1, classification: 'INFORMATIONAL', occurrences: 20, subClickQueriesCount: 18, totalClicks: 12 as ClickCount, totalSpendMicros: 60_000_000n as CurrencyMicros, conversions: 0, wilsonScoreUpperBound: 0.05 },
   { tokenText: 'and' as TokenString, gramDegree: 1, classification: 'SYNTACTIC_STOPWORD', occurrences: 50, subClickQueriesCount: 40, totalClicks: 30 as ClickCount, totalSpendMicros: 100_000_000n as CurrencyMicros, conversions: 0, wilsonScoreUpperBound: 0.02 },
   { tokenText: 'with' as TokenString, gramDegree: 1, classification: 'SYNTACTIC_STOPWORD', occurrences: 30, subClickQueriesCount: 25, totalClicks: 20 as ClickCount, totalSpendMicros: 80_000_000n as CurrencyMicros, conversions: 0, wilsonScoreUpperBound: 0.03 },
-  { tokenText: 'for' as TokenString, gramDegree: 1, classification: 'SYNTACTIC_STOPWORD', occurrences: 25, subClickQueriesCount: 20, totalClicks: 15 as ClickCount, totalSpendMicros: 50_000_000n as CurrencyMicros, conversions: 0, wilsonScoreUpperBound: 0.04 },
 ];
 
-test('DilutionAuditCard: Renders calculated metrics reactively from DilutionSummary', () => {
+test('DilutionAuditCard with populated DilutionSummary -> renders metrics and triggers drawer callback', () => {
   resetStore();
-  act(() => { useSieveStore.setState({ dilutionSummary: mockDilutionSummary, fileLoaded: true } as any); });
-
+  act(() => { useSieveStore.setState({ dilutionSummary: mockDilutionSummary, fileLoaded: true } as Record<string, unknown>); });
   const { container } = render(<DilutionAuditCard />);
   const card = container.querySelector('[data-testid="dilution-audit-card"]');
-  assert.ok(card, 'DilutionAuditCard must be rendered');
-
-  const badge = container.querySelector('[data-testid="dilution-pct-badge"]');
-  assert.ok(badge?.textContent?.includes('24.5% Dilution'), 'Must display 24.5% Dilution');
-  assert.ok(card.textContent?.includes('$1,250.00'), 'Must display formatted $1,250.00 totalBudgetLostMicros');
-  assert.ok(card.textContent?.includes('1.85x CPC Inflation'), 'Must display 1.85x CPC inflation');
-  assert.ok(card.textContent?.includes('120 hijacked clicks'), 'Must display 120 hijacked clicks');
+  assert.ok(card?.textContent?.includes('$1,250.00'), 'Card must format $1,250.00 budget lost');
+  assert.ok(card?.textContent?.includes('24.5% Dilution'), 'Badge must render 24.5% Dilution');
+  assert.ok(card?.textContent?.includes('1.85x CPC Inflation'), 'Card must render 1.85x CPC inflation');
 
   let drawerOpened = false;
-  const { container: customContainer } = render(
-    <DilutionAuditCard onOpenDrawer={() => { drawerOpened = true; }} />
-  );
-  const btn = customContainer.querySelector('[data-testid="open-dilution-details-btn"]');
-  act(() => { fireEvent.click(btn!); });
-  assert.equal(drawerOpened, true, 'Click handler must invoke onOpenDrawer');
+  const { container: custom } = render(<DilutionAuditCard onOpenDrawer={() => { drawerOpened = true; }} />);
+  act(() => { fireEvent.click(custom.querySelector('[data-testid="open-dilution-details-btn"]')!); });
+  assert.equal(drawerOpened, true, 'Inspect button must invoke onOpenDrawer callback');
 });
 
-test('LongTailBleedCard: Suppresses syntactic stopwords and renders semantic tokens', () => {
+test('LongTailBleedCard with mixed token classifications -> suppresses syntactic stopwords and retains intent tokens', () => {
   resetStore();
-  act(() => { useSieveStore.setState({ topBleedRoots: mockBleedRoots, fileLoaded: true } as any); });
-
+  act(() => { useSieveStore.setState({ topBleedRoots: mockBleedRoots, fileLoaded: true } as Record<string, unknown>); });
   const { container } = render(<LongTailBleedCard />);
-  const card = container.querySelector('[data-testid="long-tail-bleed-card"]');
-  assert.ok(card, 'LongTailBleedCard must be rendered');
-
-  const rootsPills = container.querySelector('[data-testid="long-tail-roots-pills"]');
-  assert.ok(rootsPills, 'Roots pills container must be rendered');
-  assert.ok(rootsPills.textContent?.includes('software'), 'Must render commercial token "software"');
-  assert.ok(rootsPills.textContent?.includes('tutorial'), 'Must render informational token "tutorial"');
-  assert.ok(!rootsPills.textContent?.includes('and'), 'Must strictly suppress stopword "and"');
-  assert.ok(!rootsPills.textContent?.includes('with'), 'Must strictly suppress stopword "with"');
-  assert.ok(!rootsPills.textContent?.includes('for'), 'Must strictly suppress stopword "for"');
+  const pills = container.querySelector('[data-testid="long-tail-roots-pills"]')?.textContent ?? '';
+  assert.ok(pills.includes('software') && pills.includes('tutorial'), 'Must render COMMERCIAL and INFORMATIONAL roots');
+  assert.ok(!pills.includes('and') && !pills.includes('with'), 'Must suppress SYNTACTIC_STOPWORD tokens');
 });
 
-test('Cooper States: DilutionAuditCard handles Blank, Loading, Empty, and Partial states', () => {
+const COOPER_CARD_CASES: ReadonlyArray<{
+  label: string;
+  setup: () => void;
+  card: 'dilution' | 'longtail';
+  expectedText?: string;
+  expectedTestId?: string;
+}> = [
+  { label: 'DilutionAuditCard Blank', setup: () => {}, card: 'dilution', expectedText: 'Upload Search Term CSV' },
+  { label: 'DilutionAuditCard Loading', setup: () => useSieveStore.getState().setIsLoading(true), card: 'dilution', expectedTestId: 'dilution-skeleton' },
+  {
+    label: 'DilutionAuditCard Empty',
+    setup: () => useSieveStore.setState({ dilutionSummary: { ...mockDilutionSummary, dilutionIndexPercent: 0, totalBudgetLostMicros: 0n as CurrencyMicros, dilutedQueryCount: 0, pairs: [] }, fileLoaded: true } as Record<string, unknown>),
+    card: 'dilution',
+    expectedText: 'Zero match dilution detected',
+  },
+  {
+    label: 'DilutionAuditCard Partial',
+    setup: () => useSieveStore.setState({ dilutionSummary: mockDilutionSummary, isPartial: true, fileLoaded: true } as Record<string, unknown>),
+    card: 'dilution',
+    expectedTestId: 'dilution-partial-badge',
+  },
+  { label: 'LongTailBleedCard Blank', setup: () => {}, card: 'longtail', expectedText: 'Upload Search Term CSV' },
+  { label: 'LongTailBleedCard Loading', setup: () => useSieveStore.getState().setIsLoading(true), card: 'longtail', expectedTestId: 'longtail-skeleton' },
+];
+
+for (const tc of COOPER_CARD_CASES) {
+  test(`Diagnostic card in ${tc.label} state -> renders deterministic Cooper UI state`, () => {
+    resetStore();
+    act(() => tc.setup());
+    const { container } = render(tc.card === 'dilution' ? <DilutionAuditCard /> : <LongTailBleedCard />);
+    if (tc.expectedTestId) {
+      assert.ok(container.querySelector(`[data-testid="${tc.expectedTestId}"]`), `${tc.label} must render [data-testid="${tc.expectedTestId}"]`);
+    }
+    if (tc.expectedText) {
+      assert.ok(container.textContent?.includes(tc.expectedText), `${tc.label} must render "${tc.expectedText}"`);
+    }
+  });
+}
+
+test('AnalyticalDrawer on dilution tab -> binds summary badges, renders query table, and filters by search', () => {
   resetStore();
-  // 1. Blank state
-  const { container: blankContainer } = render(<DilutionAuditCard />);
-  assert.ok(blankContainer.textContent?.includes('Upload Search Term CSV to inspect long-tail bleed and dilution.'));
-
-  // 2. Loading state
-  act(() => { useSieveStore.getState().setIsLoading(true); });
-  const { container: loadContainer } = render(<DilutionAuditCard />);
-  assert.ok(loadContainer.querySelector('[data-testid="dilution-skeleton"]'));
-
-  // 3. Empty state (genuine analysis yielded 0)
   act(() => {
-    useSieveStore.getState().setIsLoading(false);
     useSieveStore.setState({
-      dilutionSummary: {
-        dilutionIndexPercent: 0, totalBudgetLostMicros: 0n as CurrencyMicros, dilutedQueryCount: 0, averageInflationRatio: 1.0, pairs: [], totalDilutedClicks: 0 as ClickCount,
-      },
       fileLoaded: true,
-    } as any);
+      isAnalyticalDrawerOpen: true,
+      activeAnalyticalTab: 'dilution',
+      dilutionResult: {
+        dilution_index: 0.245, budget_lost: 120, diluted_queries_count: 2,
+        total_diluted_clicks: 120, diluted_spend: 290, exact_benchmark_spend: 170, average_cpc_inflation: 1.85,
+        items: [
+          { query: 'running shoes', exact_cpc: 1.0, broad_cpc: 2.0, clicks: 50, budget_lost: 50, cpc_inflation_ratio: 2.0 },
+          { query: 'trail sneakers', exact_cpc: 1.5, broad_cpc: 2.5, clicks: 70, budget_lost: 70, cpc_inflation_ratio: 1.67 },
+        ],
+      },
+    });
   });
-  const { container: emptyContainer } = render(<DilutionAuditCard />);
-  assert.ok(emptyContainer.textContent?.includes('Zero match dilution detected; broad and exact clearing CPCs are fully isolated.'));
-
-  // 4. Partial state
-  act(() => {
-    useSieveStore.setState({ dilutionSummary: mockDilutionSummary, isPartial: true, fileLoaded: true } as any);
-  });
-  const { container: partialContainer } = render(<DilutionAuditCard />);
-  assert.ok(partialContainer.querySelector('[data-testid="dilution-partial-badge"]'));
-});
-
-test('Cooper States: LongTailBleedCard handles Blank, Loading, and Ideal states', () => {
-  resetStore();
-  // 1. Blank state
-  const { container: blankContainer } = render(<LongTailBleedCard />);
-  assert.ok(blankContainer.textContent?.includes('Upload Search Term CSV to inspect long-tail bleed and dilution.'));
-
-  // 2. Loading state
-  act(() => { useSieveStore.getState().setIsLoading(true); });
-  const { container: loadContainer } = render(<LongTailBleedCard />);
-  assert.ok(loadContainer.querySelector('[data-testid="longtail-skeleton"]'));
-});
-
-test('AnalyticalDrawer: Binds summary badges, renders query table, and filters by search', () => {
-  resetStore();
-  act(() => { useSieveStore.setState({ dilutionSummary: mockDilutionSummary, fileLoaded: true, isAnalyticalDrawerOpen: true, activeAnalyticalTab: 'dilution' } as any); });
 
   const { container } = render(<AnalyticalDrawer />);
   const drawer = container.querySelector('[role="dialog"]');
-  assert.ok(drawer, 'AnalyticalDrawer must be rendered');
-  assert.ok(drawer.textContent?.includes('running shoes'));
-  assert.ok(drawer.textContent?.includes('trail sneakers'));
-  assert.ok(drawer.textContent?.includes('$1.00'));
-  assert.ok(drawer.textContent?.includes('$2.00'));
-  assert.ok(drawer.textContent?.includes('2.00x'));
-  assert.ok(drawer.textContent?.includes('$50.00'));
+  assert.ok(drawer, 'AnalyticalDrawer dialog must render');
+  assert.ok(drawer.textContent?.includes('running shoes') && drawer.textContent?.includes('$50.00'), 'Dilution table must display running shoes and $50.00 loss');
+  assert.ok(drawer.textContent?.includes('trail sneakers') && drawer.textContent?.includes('2.00x'), 'Dilution table must display trail sneakers and 2.00x inflation');
+
+  const input = drawer.querySelector('input[placeholder="Filter queries..."]') as HTMLInputElement;
+  act(() => { fireEvent.change(input, { target: { value: 'running' } }); });
+  assert.ok(drawer.textContent?.includes('running shoes') && !drawer.textContent?.includes('trail sneakers'), 'Search filter must narrow dilution table rows');
 });

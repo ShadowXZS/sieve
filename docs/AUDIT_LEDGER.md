@@ -749,6 +749,80 @@ All architectural rules, physical line ceilings ($\le 250$ lines/file), zero-arb
 
 I attest that the SIEVE codebase has undergone a zero-drift, comprehensive system audit following Hotfix 4.2d. The system strictly complies with Clean Architecture inward dependency contracts, enforces zero floating-point currency representation, manages Web Worker 16-thread lifecycle memory without leaks, and maintains a strict $\le 250$-line single-responsibility ceiling across all source files.
 
+---
+
+## 8. Code & Test Suite Structural Audit Ledger
+
+**Auditor Persona:** Code & Test Suite Auditor (*Refactoring*, *Software Engineering at Google*)  
+**Enforced Rules:** `.antigravity/rules/01-architecture.md`, `04-dead-code.md`, `05-test-refactorer.md`, `06-ui-invariants.md`, `07-state-determinism.md`
+
+### A. ESLint `max-lines` Tightening & LOC Ceiling Enforcement
+
+Removed the 14-file legacy `max-lines: 'off'` exemption list from `eslint.config.js` and enforced strict non-blank, non-comment line ceilings across all `134` TypeScript source files in `src/`:
+- **UI Components (`src/components/**/*.tsx`, `src/App.tsx`):** `<= 150` non-blank, non-comment LOC (**0 violations**, max observed: `AnalyticalDrawer.tsx` at `145` LOC).
+- **Domain, Worker, Crypto, Parser, Formatter, State & PDF (`src/**/*.ts(x)`):** `<= 250` non-blank, non-comment LOC (**0 violations**, max observed: `useSieveStore.ts` at `223` LOC).
+
+#### Decomposed Modules & Extracted Units
+
+| Original Module | Extracted / Refactored Modules | Non-Blank/Non-Comment LOC |
+| :--- | :--- | :--- |
+| `src/components/analytics/LongTailBleedCard.tsx` | `src/components/analytics/diagnosticModels.ts` (new)<br>`src/components/analytics/LongTailBleedCard.tsx`<br>`src/components/analytics/DilutionAuditCard.tsx` | `111` LOC (`129` physical)<br>`109` LOC (`123` physical)<br>`112` LOC (`127` physical) |
+| `src/components/analytics/PowerQueryDrawer.tsx` | `src/components/analytics/usePowerQueryController.ts` (new)<br>`src/components/analytics/PowerQuerySchemaBar.tsx` (new)<br>`src/components/analytics/PowerQueryDrawer.tsx`<br>`src/components/analytics/PowerQueryResultsTable.tsx` | `132` LOC (`149` physical)<br>`71` LOC (`80` physical)<br>`120` LOC (`137` physical)<br>`41` LOC (`48` physical) |
+| `src/components/dashboard/AnalyticalDrawer.tsx` | `src/components/dashboard/drawer/useAnalyticalDrawer.ts` (new)<br>`src/components/dashboard/AnalyticalDrawer.tsx` | `87` LOC (`104` physical)<br>`145` LOC (`163` physical) |
+| `src/components/export/ExportPreviewSection.tsx` | `src/components/export/exportFormatTabs.ts` (new)<br>`src/components/export/ExportPreviewSection.tsx` | `50` LOC (`57` physical)<br>`120` LOC (`134` physical) |
+| `src/components/kpi/BidElasticityProbe.tsx` | `src/components/kpi/ElasticitySpectrumPanel.tsx` (new)<br>`src/components/kpi/BidElasticityProbe.tsx` | `86` LOC (`96` physical)<br>`127` LOC (`143` physical) |
+| `src/components/sliders/ThresholdControls.tsx` | `src/components/sliders/ThresholdControls.tsx` (data-driven config) | `130` LOC (`148` physical) |
+| `src/components/reports/ReportConfigModal.tsx` & `ReportSettingsForm.tsx` | `src/components/reports/useReportConfig.ts` (new)<br>`src/components/reports/ReportReallocationBox.tsx` (new)<br>`src/components/reports/ReportLayoutSelector.tsx` (new)<br>`src/components/reports/ReportSettingsForm.tsx`<br>`src/components/reports/ReportConfigModal.tsx` | `94` LOC (`112` physical)<br>`96` LOC (`106` physical)<br>`59` LOC (`69` physical)<br>`109` LOC (`122` physical)<br>`103` LOC (`116` physical) |
+
+---
+
+### B. Dead Code, Unused Exports & Magic Literal Cleanup
+
+1. **Redundant Barrel Deletion:** Removed `src/components/dropzone/useFileIngestion.ts` and updated `src/components/dropzone/FileDropzone.tsx` to import directly from `../../hooks/useFileIngestion.ts`.
+2. **Excised Unused Exports & Helpers:**
+   - `src/state/useSieveStore.ts`: removed unused `fromMicros`.
+   - `src/reports/pdf/formatters.ts`: removed unused `formatPdfConversions` / `formatConversions`.
+   - `src/reports/pdf/components/MetricCardsGrid.tsx`: removed unused `getBigNumberStyle`.
+   - `src/adapters/parsers/platform_detector.ts`: removed unused `isHeaderRowCandidate`.
+   - `src/analytics/duckdb.ts`: removed unused `bindSearchTermsColumns`.
+   - `src/analytics/arrow_bridge.ts`: removed unused `COLUMNAR_MAGIC`, `COLUMNAR_HEADER_BYTES`, `parseColumnarHeader`, `tokensToArrowTable`, `tokenMatrixToArrowTable`, and `tokenMatrixToArrowIpc`.
+   - `src/sync/filesystem.ts`: removed unused `MockWritableStream`, `MockFileHandle`, and `normalizeVaultFilename`.
+   - `src/crypto/hash.ts`: removed unused `sortKeysRecursively` and `computeSha256`.
+   - `src/utils/csvParser.ts`: removed unused `splitBufferIntoChunks` and unused local `chunkLen`.
+   - *Retained canonical analytics helpers:* Kept `src/utils/executiveAnalytics*.ts` intact because `ExecutiveDashboard.tsx`, `BidElasticityProbe.tsx`, `AnalyticalDrawer.tsx`, `ReportConfigModal.tsx`, `AuditOnePager.tsx`, `ForensicDeck.tsx`, and `useSieveStore.ts` actively depend on them.
+3. **Design Token & Magic Literal Normalization:**
+   - Added `cyan500: '#06b6d4'` to `src/reports/pdf/tokens.ts`; replaced raw hex swatches in `ReportLayoutSelector.tsx` with semantic `swatchClass` Tailwind tokens and normalized `red-*` / arbitrary `top-[2px]` / `left-[2px]` in `ReportReallocationBox.tsx`.
+   - Replaced ad-hoc `text-[10px]` / `text-[11px]` with `text-xs`, `max-w-[120px]` with `max-w-32` (`DilutionAuditCard.tsx`), and `max-h-[420px]` with `max-h-96` (`PowerQueryResultsTable.tsx`).
+   - Removed redundant inline `style={{ contain: 'content' }}` in `ThresholdControls.tsx` (already provided via `.contain-content` in `src/styles/theme.css`).
+
+---
+
+### C. Test Suite Refactoring Summary
+
+Refactored all in-scope test files across `src/**/*.spec.*`, `tests/unit/*.test.ts`, `tests/components/*.test.tsx`, `tests/wasm/*.test.ts`, and `tests/e2e/*.test.ts` to enforce `[action] -> [outcome]` intent titles, parameterized data-driven test tables (`for (const tc of [...])`), isolated per-assertion diagnostic failure messages, and observable boundary assertions:
+- **In-Source Specs (`14` files):** Corrected stale expectations in `src/components/analytics/DilutionAuditCard.spec.tsx` (`dilutionResult` state field) and `src/reports/pdf/renderer.spec.ts` (Cobb-Douglas `+3,218 Conv.` / `91.6%` / `0%` expectations), while keeping `PowerQueryDrawer.spec.tsx` (`105` LOC) and `KeywordVirtualGrid.spec.tsx` (`130` LOC) strictly `<= 150` LOC.
+- **Unit Suites (`13` files in `tests/unit/`):** Refactored all 13 unit suites with parameterized matrices for currency formatting, marginal waste, PII patterns, CSV/Arrow mappings, and DuckDB timeouts.
+- **Component Suites (`9` files in `tests/components/`):** Standardized `app_flow`, `brand_header`, `currency_selector`, `file_dropzone`, `keyword_virtual_grid`, `long_tail_dilution_card`, `power_query_drawer`, and `privacy_badge_modal` (alongside already-compliant `executive_dashboard.test.tsx`); populated required `projectedConversions: 0` on `ReallocationModel` test fixture in `tests/components/privacy_badge_modal.test.tsx`.
+- **WASM & E2E Suites (`3` WASM + `2` E2E files):** Parameterized schema detection, CPA drag, edit distance, and safe-list match modes in `tests/wasm/*.test.ts` and modernized `tests/e2e/privacy_vault.test.ts` and `tests/e2e/release_hardening.test.ts` (`tests/wasm_bridge.test.mjs` left untouched per scope).
+
+---
+
+### D. Final Verification Exit Gate
+
+| Check | Command | Observed Result |
+| :--- | :--- | :--- |
+| **TypeCheck, Lint & Cargo Check** | `pnpm tsc --noEmit && pnpm run lint && cargo check --offline -p sieve_core` | Exit `0` (0 TS errors, 0 ESLint errors/warnings) |
+| **LOC Ceiling Scan (`src/`)** | Node AST/line scan across `134` `.ts`/`.tsx` files | `0` UI files `> 150` LOC (`max: 145`); `0` Domain/Service files `> 250` LOC (`max: 223`) |
+| **Rust Core Suite** | `cargo test --offline -p sieve_core` | `34 / 34` passed |
+| **WASM Test Suite (incl. bridge)** | `pnpm run test:wasm` | `39 / 39` passed |
+| **Component Test Suite (Guarded)** | `timeout -k 2 20s pnpm run test:components` | `69 / 69` passed |
+| **Unit Test Suite** | `pnpm run test:unit` | `149 / 149` passed |
+| **E2E Privacy & Hardening Suite** | `timeout -k 2 20s node --import tsx --import ./tests/setup.ts --test tests/e2e/*.test.ts` | `11 / 11` passed |
+| **Full Master Test Runner** | `pnpm test` (`build:wasm` + `test:rs` + `scripts/test-runner.mjs`) | `34 / 34` Rust + `261 / 261` JS/TS passed |
+| **In-Source Spec Runner** | `node --import tsx --import ./tests/setup.ts --test src/**/*.spec.*` (14 explicit paths) | `150 / 150` passed |
+| **Production Build** | `pnpm run build` | Exit `0` (`dist/` bundle built cleanly) |
+
+
 
 
 

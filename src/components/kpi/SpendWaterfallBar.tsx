@@ -109,13 +109,13 @@ export const SpendWaterfallBar: React.FC<SpendWaterfallBarProps> = ({ className 
           <div>
             <div className="flex items-center justify-between text-emerald-400 text-xs font-semibold mb-1">
               <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-emerald-500" />Protected Spend</span>
-              <span className="font-mono tabular-nums text-[11px]">{securedWidth.toFixed(1)}%</span>
+              <span className="font-mono tabular-nums text-xs">{securedWidth.toFixed(1)}%</span>
             </div>
             <div data-testid="waterfall-secured-value" className="text-base sm:text-lg font-bold font-mono tabular-nums text-zinc-100">
               {formatCurrencyMicros(securedSpendMicros, currency)}
             </div>
           </div>
-          <div className="text-[10px] text-zinc-500 mt-2">Safe-list locked traffic driving conversions</div>
+          <div className="text-xs text-zinc-500 mt-2">Safe-list locked traffic driving conversions</div>
         </div>
 
         {/* Amber: Exploratory Spend */}
@@ -123,13 +123,13 @@ export const SpendWaterfallBar: React.FC<SpendWaterfallBarProps> = ({ className 
           <div>
             <div className="flex items-center justify-between text-amber-400 text-xs font-semibold mb-1">
               <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-amber-500" />Exploratory Spend</span>
-              <span className="font-mono tabular-nums text-[11px]">{exploratoryWidth.toFixed(1)}%</span>
+              <span className="font-mono tabular-nums text-xs">{exploratoryWidth.toFixed(1)}%</span>
             </div>
             <div data-testid="waterfall-exploratory-value" className="text-base sm:text-lg font-bold font-mono tabular-nums text-zinc-100">
               {formatCurrencyMicros(exploratorySpendMicros, currency)}
             </div>
           </div>
-          <div className="text-[10px] text-zinc-500 mt-2">High CPC & low sample queries testing intent</div>
+          <div className="text-xs text-zinc-500 mt-2">High CPC & low sample queries testing intent</div>
         </div>
 
         {/* Rose: Waste Bleed Spend */}
@@ -137,13 +137,13 @@ export const SpendWaterfallBar: React.FC<SpendWaterfallBarProps> = ({ className 
           <div>
             <div className="flex items-center justify-between text-rose-400 text-xs font-semibold mb-1">
               <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-rose-500" />Identified Waste</span>
-              <span className="font-mono tabular-nums text-[11px]">{wasteWidth.toFixed(1)}%</span>
+              <span className="font-mono tabular-nums text-xs">{wasteWidth.toFixed(1)}%</span>
             </div>
             <div data-testid="waterfall-waste-value" className="text-base sm:text-lg font-bold font-mono tabular-nums text-zinc-100">
               {formatCurrencyMicros(wasteSpendMicros, currency)}
             </div>
           </div>
-          <div className="text-[10px] text-zinc-500 mt-2">Negative candidates causing direct CPA drag</div>
+          <div className="text-xs text-zinc-500 mt-2">Negative candidates causing direct CPA drag</div>
         </div>
 
         {/* Indigo: Reallocation Yield Potential */}
@@ -151,13 +151,13 @@ export const SpendWaterfallBar: React.FC<SpendWaterfallBarProps> = ({ className 
           <div>
             <div className="flex items-center justify-between text-indigo-400 text-xs font-semibold mb-1">
               <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-indigo-500" />Recovery Yield</span>
-              <span className="font-mono tabular-nums text-[11px] text-emerald-400 flex items-center"><ArrowRight className="w-2.5 h-2.5 inline mr-0.5" />Lift</span>
+              <span className="font-mono tabular-nums text-xs text-emerald-400 flex items-center"><ArrowRight className="w-2.5 h-2.5 inline mr-0.5" />Lift</span>
             </div>
             <div data-testid="waterfall-reallocation-value" className="text-base sm:text-lg font-bold font-mono tabular-nums text-indigo-400">
               +{metrics.incrementalConversions.toLocaleString()} Convs
             </div>
           </div>
-          <div className="text-[10px] text-zinc-500 mt-2 font-mono tabular-nums">Annual: {formatCurrencyMicros(metrics.annualizedRecoveryMicros, currency)}</div>
+          <div className="text-xs text-zinc-500 mt-2 font-mono tabular-nums">Annual: {formatCurrencyMicros(metrics.annualizedRecoveryMicros, currency)}</div>
         </div>
       </div>
     </div>

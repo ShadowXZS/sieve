@@ -21,7 +21,7 @@ export interface MetricCardsGridProps {
 }
 
 /** Determines dynamic typography styling for primary card big numbers */
-export function getBigNumberStyle(formattedValue: string) {
+function getBigNumberStyle(formattedValue: string) {
   const len = formattedValue.length;
   if (len > 14) return styles.cardBigNumberCompact; // 11pt
   if (len > 12) return styles.cardBigNumberMedium;  // 13pt

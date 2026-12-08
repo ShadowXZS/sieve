@@ -4,10 +4,9 @@
  */
 import React, { useMemo } from 'react';
 import { Layers, ArrowRight, CheckCircle2 } from 'lucide-react';
-import { useSieveStore, formatCurrencyMicros, toMicros } from '../../state/useSieveStore.ts';
-import { NgramTokenizerEngine } from '../../domain/engines/tokenizer_engine.ts';
-import { isSyntacticStopword } from '../../domain/engines/stopwords.ts';
-import type { AggregatedTokenMetric, SearchTermRecord, QueryString, ClickCount, ImpressionCount, CurrencyMicros, PlatformMatchType } from '../../domain/types/index.ts';
+import { useSieveStore, formatCurrencyMicros } from '../../state/useSieveStore.ts';
+import type { AggregatedTokenMetric } from '../../domain/types/index.ts';
+import { deriveLongTailBleedModel } from './diagnosticModels.ts';
 
 export interface LongTailBleedCardProps {
   className?: string;
@@ -22,64 +21,14 @@ export const LongTailBleedCard: React.FC<LongTailBleedCardProps> = ({ className 
 
   const activeKeywords = useMemo(() => (filteredKeywords.length > 0 ? filteredKeywords : keywords), [filteredKeywords, keywords]);
 
-  const { topBleedRoots, totalQueries, totalWasteMicros, isPartialDetected } = useMemo(() => {
-    let rawRoots: readonly AggregatedTokenMetric[] = storeRoots ?? [];
-    let qCount = 0;
-    let wasteMicros = 0n as CurrencyMicros;
-    const targetCpaMicros = toMicros(thresholds.targetCPA ?? 50);
-
-    if (!storeRoots && activeKeywords.length > 0) {
-      const searchTerms: SearchTermRecord[] = activeKeywords.map((k, idx) => {
-        const q = (k.keyword || `term_${idx}`) as QueryString;
-        const clicks = (k.clicks ?? 0) as ClickCount;
-        const spendMicros = toMicros(k.cost !== undefined ? k.cost : (k.marginalWaste ?? 0));
-        return {
-          id: k.id || k.sha256Hash || `kw_${idx}`,
-          rawQuery: q,
-          normalizedQuery: q.toLowerCase().replace(/[\[\]]/g, '') as QueryString,
-          campaignName: k.firstSeenCampaign || k.campaignId || 'campaign',
-          adGroupName: k.adGroupId || 'adgroup',
-          matchType: (k.matchType ? (k.matchType.toUpperCase() as PlatformMatchType) : 'BROAD'),
-          clicks,
-          impressions: 0 as unknown as ImpressionCount,
-          conversions: k.conversions ?? 0,
-          spendMicros,
-          revenueMicros: 0n as CurrencyMicros,
-          averageCpcMicros: clicks > 0 ? ((spendMicros / BigInt(Math.round(clicks))) as CurrencyMicros) : (0n as CurrencyMicros),
-          hasCollision: Boolean(k.hasCollision),
-        };
-      });
-
-      const bleedTerms = searchTerms.filter((t) => t.clicks <= 2);
-      qCount = bleedTerms.length;
-      for (const t of bleedTerms) {
-        wasteMicros = (wasteMicros + (t.conversions <= 0 ? t.spendMicros : (t.spendMicros > targetCpaMicros ? t.spendMicros - targetCpaMicros : 0n))) as CurrencyMicros;
-      }
-      rawRoots = new NgramTokenizerEngine().topBleedRoots(searchTerms, 10);
-    } else if (storeRoots) {
-      qCount = storeRoots.reduce((s, r) => s + r.occurrences, 0);
-      wasteMicros = storeRoots.reduce((s, r) => (s + r.totalSpendMicros) as CurrencyMicros, 0n as CurrencyMicros);
-    }
-
-    // STRICT STOPWORD SUPPRESSION: Only COMMERCIAL, INFORMATIONAL, or BRAND; never prepositions/articles/conjunctions
-    const filteredRoots = rawRoots.filter((root) => {
-      const token = root.tokenText.toLowerCase().trim();
-      if (isSyntacticStopword(token)) return false;
-      return root.classification === 'COMMERCIAL' || root.classification === 'INFORMATIONAL' || root.classification === 'BRAND';
-    });
-
-    return {
-      topBleedRoots: filteredRoots,
-      totalQueries: qCount,
-      totalWasteMicros: wasteMicros,
-      isPartialDetected: isPartialExplicit || (filteredRoots.length > 0 && activeKeywords.some((k) => (k.clicks ?? 0) > 2)),
-    };
-  }, [storeRoots, isPartialExplicit, activeKeywords, thresholds.targetCPA]);
+  const { topBleedRoots, totalQueries, totalWasteMicros, isPartialDetected } = useMemo(
+    () => deriveLongTailBleedModel(activeKeywords, storeRoots, thresholds.targetCPA ?? 50, isPartialExplicit),
+    [activeKeywords, storeRoots, thresholds.targetCPA, isPartialExplicit]
+  );
 
   const isStateBlank = !fileLoaded && activeKeywords.length === 0 && !storeRoots?.length;
   const isStateLoading = isLoading || isIngesting;
   const isStateEmpty = !isStateLoading && !isStateBlank && topBleedRoots.length === 0;
-
   const handleOpen = () => (onOpenDrawer ? onOpenDrawer() : setAnalyticalDrawerOpen(true, 'long-tail'));
 
   return (
@@ -98,12 +47,12 @@ export const LongTailBleedCard: React.FC<LongTailBleedCardProps> = ({ className 
             </span>
           </div>
           {isPartialDetected && !isStateLoading && !isStateBlank && (
-            <span data-testid="longtail-partial-badge" className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+            <span data-testid="longtail-partial-badge" className="px-1.5 py-0.5 rounded text-xs font-mono font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/30">
               Partial: Ad group subset
             </span>
           )}
           {!isStateBlank && !isStateLoading && !isStateEmpty && (
-            <span data-testid="long-tail-query-badge" className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums font-semibold bg-rose-500/10 text-rose-400 border border-rose-500/20">
+            <span data-testid="long-tail-query-badge" className="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-mono tabular-nums font-semibold bg-rose-500/10 text-rose-400 border border-rose-500/20">
               {totalQueries.toLocaleString()} queries (&le;2 clicks)
             </span>
           )}
@@ -136,16 +85,16 @@ export const LongTailBleedCard: React.FC<LongTailBleedCardProps> = ({ className 
 
             {topBleedRoots.length > 0 && (
               <div className="mt-2 pt-2 border-t border-zinc-800/60">
-                <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-medium mb-1.5">Top Bleed Roots</div>
+                <div className="text-xs uppercase tracking-wider text-zinc-500 font-medium mb-1.5">Top Bleed Roots</div>
                 <div className="flex flex-wrap gap-1.5" data-testid="long-tail-roots-pills">
                   {topBleedRoots.slice(0, 4).map((root) => (
                     <span
                       key={root.tokenText}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-mono bg-zinc-800/80 border border-zinc-700/60 text-zinc-200"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono bg-zinc-800/80 border border-zinc-700/60 text-zinc-200"
                       title={`${root.occurrences} queries, ${formatCurrencyMicros(root.totalSpendMicros, currency)} spend`}
                     >
                       <span className="font-semibold text-rose-300">{root.tokenText}</span>
-                      <span className="text-[10px] text-zinc-500 font-normal">({formatCurrencyMicros(root.totalSpendMicros, currency)})</span>
+                      <span className="text-xs text-zinc-500 font-normal">({formatCurrencyMicros(root.totalSpendMicros, currency)})</span>
                     </span>
                   ))}
                 </div>

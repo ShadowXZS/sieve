@@ -10,7 +10,7 @@ import React from 'react';
 import { UploadCloud, FileText, AlertCircle } from 'lucide-react';
 import type { SieveWorkerPool } from '../../workers/worker_pool.ts';
 import { ArchivalNoticeBanner } from './ArchivalNoticeBanner.tsx';
-import { useFileIngestion } from './useFileIngestion.ts';
+import { useFileIngestion } from '../../hooks/useFileIngestion.ts';
 
 export interface FileDropzoneProps {
   workerPool?: SieveWorkerPool;

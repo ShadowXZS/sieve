@@ -28,46 +28,46 @@ export const LongTailTabContent: React.FC<LongTailTabContentProps> = ({
       {/* Summary Metrics Banner */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 rounded-lg bg-zinc-900/60 border border-zinc-800">
         <div>
-          <span className="text-[10px] uppercase tracking-wider text-zinc-500 font-medium">
+          <span className="text-xs uppercase tracking-wider text-zinc-500 font-medium">
             Long-Tail Queries
           </span>
           <div className="text-lg font-bold font-mono tabular-nums text-zinc-200">
             {longTail.total_long_tail_queries.toLocaleString()}
           </div>
-          <span className="text-[10px] text-zinc-500">&le; 2 clicks each</span>
+          <span className="text-xs text-zinc-500">&le; 2 clicks each</span>
         </div>
         <div>
-          <span className="text-[10px] uppercase tracking-wider text-rose-400 font-medium">
+          <span className="text-xs uppercase tracking-wider text-rose-400 font-medium">
             Collective Waste
           </span>
           <div className="text-lg font-bold font-mono tabular-nums text-rose-400">
             {formatCurrency(longTail.total_long_tail_waste, currency)}
           </div>
-          <span className="text-[10px] text-zinc-500">Non-converting spend</span>
+          <span className="text-xs text-zinc-500">Non-converting spend</span>
         </div>
         <div>
-          <span className="text-[10px] uppercase tracking-wider text-zinc-500 font-medium">
+          <span className="text-xs uppercase tracking-wider text-zinc-500 font-medium">
             Total Clicks
           </span>
           <div className="text-lg font-bold font-mono tabular-nums text-zinc-200">
             {longTail.total_long_tail_clicks.toLocaleString()}
           </div>
-          <span className="text-[10px] text-zinc-500">Long-tail traffic</span>
+          <span className="text-xs text-zinc-500">Long-tail traffic</span>
         </div>
         <div>
-          <span className="text-[10px] uppercase tracking-wider text-zinc-500 font-medium">
+          <span className="text-xs uppercase tracking-wider text-zinc-500 font-medium">
             Shared Roots
           </span>
           <div className="text-lg font-bold font-mono tabular-nums text-emerald-400">
             {longTail.identified_root_tokens_count}
           </div>
-          <span className="text-[10px] text-zinc-500">&ge; 2 queries</span>
+          <span className="text-xs text-zinc-500">&ge; 2 queries</span>
         </div>
       </div>
 
       {/* Table of Shared Root Tokens */}
       <div className="rounded-xl border border-zinc-800 overflow-hidden bg-zinc-900/40">
-        <div className="grid grid-cols-12 gap-2 px-3 py-2.5 bg-zinc-950 border-b border-zinc-800 text-[10px] font-semibold text-zinc-400 uppercase tracking-wider select-none">
+        <div className="grid grid-cols-12 gap-2 px-3 py-2.5 bg-zinc-950 border-b border-zinc-800 text-xs font-semibold text-zinc-400 uppercase tracking-wider select-none">
           <div className="col-span-4">Shared Root Token</div>
           <div className="col-span-2 text-center">Queries</div>
           <div className="col-span-2 text-center">Clicks</div>
@@ -107,7 +107,7 @@ export const LongTailTabContent: React.FC<LongTailTabContentProps> = ({
                       type="button"
                       onClick={() => onCopy(`[${rt.token}]`)}
                       title="Copy exact negative rule"
-                      className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-mono bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 transition-colors"
+                      className="flex items-center gap-1 px-2 py-1 rounded text-xs font-mono bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 transition-colors"
                     >
                       {isCopied ? (
                         <Check className="w-3 h-3 text-emerald-400" />

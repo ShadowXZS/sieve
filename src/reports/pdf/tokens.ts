@@ -60,6 +60,7 @@ export const EXECUTIVE_COLOR_TOKENS = {
     slate700: '#334155',
     zinc200: '#e4e4e7',
     pink600: '#db2777',
+    cyan500: '#06b6d4',
   },
 } as const;
 

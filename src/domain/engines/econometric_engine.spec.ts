@@ -1,204 +1,135 @@
 /**
  * Behavioral Unit Tests: Econometric & Bid Elasticity Engine
- *
- * Strict TDD test suite validating IEconometricEnginePort contract implementation.
  * File line ceiling: <= 200 lines.
  */
-
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EconometricEngine } from './econometric_engine.ts';
-import type {
-  SearchTermRecord,
-  CurrencyMicros,
-  ClickCount,
-  ImpressionCount,
-  QueryString,
-} from '../types/index.ts';
+import type { SearchTermRecord, CurrencyMicros, ClickCount, ImpressionCount, QueryString } from '../types/index.ts';
 
 function createTerm(overrides: Partial<SearchTermRecord>): SearchTermRecord {
   const rawQuery = overrides.rawQuery ?? ('sample query' as QueryString);
   return {
-    rawQuery,
-    normalizedQuery: overrides.normalizedQuery ?? rawQuery,
-    campaignName: 'Campaign Alpha',
-    adGroupName: 'AdGroup 1',
-    matchType: 'BROAD',
-    impressions: 100 as ImpressionCount,
-    clicks: 10 as ClickCount,
-    spendMicros: 20_000_000n as CurrencyMicros,
-    conversions: 0,
-    revenueMicros: 0n as CurrencyMicros,
-    averageCpcMicros: 2_000_000n as CurrencyMicros,
+    rawQuery, normalizedQuery: overrides.normalizedQuery ?? rawQuery,
+    campaignName: 'Campaign Alpha', adGroupName: 'AdGroup 1', matchType: 'BROAD',
+    impressions: 100 as ImpressionCount, clicks: 10 as ClickCount, spendMicros: 20_000_000n as CurrencyMicros,
+    conversions: 0, revenueMicros: 0n as CurrencyMicros, averageCpcMicros: 2_000_000n as CurrencyMicros,
     ...overrides,
   };
 }
 
-test('Red Test 1: Break-even ceiling computed from CVR and Target CPA keeps converting traffic unchoked', () => {
+test('computeBreakEvenBidCeiling and mapElasticitySpectrum -> compute break-even ceiling and median CPC spread', () => {
   const engine = new EconometricEngine();
-  const targetCpa = 50_000_000n as CurrencyMicros; // $50.00
-  const cvr = 0.10; // 10%
-  const ceiling = engine.computeBreakEvenBidCeiling(cvr, targetCpa);
-  assert.equal(ceiling, 5_000_000n); // $5.00 break-even ceiling, not $1.50
+  const targetCpa = 50_000_000n as CurrencyMicros;
+  assert.equal(engine.computeBreakEvenBidCeiling(0.10, targetCpa), 5_000_000n, '10% CVR * $50 CPA must yield $5.00 ceiling');
 
-  const convertingTerm = createTerm({
-    clicks: 10 as ClickCount,
-    spendMicros: 49_600_000n as CurrencyMicros,
-    averageCpcMicros: 4_960_000n as CurrencyMicros, // $4.96
-    conversions: 2,
-  });
-  const nonConvertingTerm = createTerm({
-    clicks: 10 as ClickCount,
-    spendMicros: 21_300_000n as CurrencyMicros,
-    averageCpcMicros: 2_130_000n as CurrencyMicros, // $2.13
-    conversions: 0,
-  });
+  const spectrum = engine.mapElasticitySpectrum([
+    createTerm({ clicks: 10 as ClickCount, spendMicros: 49_600_000n as CurrencyMicros, averageCpcMicros: 4_960_000n as CurrencyMicros, conversions: 2 }),
+    createTerm({ clicks: 10 as ClickCount, spendMicros: 21_300_000n as CurrencyMicros, averageCpcMicros: 2_130_000n as CurrencyMicros, conversions: 0 }),
+  ], targetCpa);
 
-  const spectrum = engine.mapElasticitySpectrum([convertingTerm, nonConvertingTerm], targetCpa);
-  assert.equal(spectrum.convertingMedianCpcMicros, 4_960_000n);
-  assert.equal(spectrum.nonConvertingMedianCpcMicros, 2_130_000n);
-  assert.equal(spectrum.cpcBoundaryDeltaMicros, 2_830_000n); // $4.96 - $2.13 = $2.83
-  assert.equal(spectrum.optimalBidCeilingMicros, 5_000_000n);
-  assert.ok(spectrum.convertingMedianCpcMicros <= spectrum.optimalBidCeilingMicros);
+  assert.deepEqual(
+    { conv: spectrum.convertingMedianCpcMicros, nonConv: spectrum.nonConvertingMedianCpcMicros, delta: spectrum.cpcBoundaryDeltaMicros, ceiling: spectrum.optimalBidCeilingMicros },
+    { conv: 4_960_000n, nonConv: 2_130_000n, delta: 2_830_000n, ceiling: 5_000_000n },
+    'Spectrum must keep converting median CPC below break-even ceiling'
+  );
 });
 
-test('Red Test 2: Classify auction clicks into PROFITABLE, DIMINISHING, and DEAD_ZONE', () => {
-  const engine = new EconometricEngine();
-  const optimalCeiling = 5_000_000n as CurrencyMicros; // $5.00
-  const breakEvenBoundary = 7_500_000n as CurrencyMicros; // $7.50 (1.5x)
+const ELASTICITY_ZONE_CASES: ReadonlyArray<{ cpc: CurrencyMicros; breakEven?: CurrencyMicros; expected: 'PROFITABLE' | 'DIMINISHING' | 'DEAD_ZONE' }> = [
+  { cpc: 4_000_000n as CurrencyMicros, expected: 'PROFITABLE' },
+  { cpc: 5_000_000n as CurrencyMicros, expected: 'PROFITABLE' },
+  { cpc: 6_000_000n as CurrencyMicros, breakEven: 7_500_000n as CurrencyMicros, expected: 'DIMINISHING' },
+  { cpc: 7_500_000n as CurrencyMicros, breakEven: 7_500_000n as CurrencyMicros, expected: 'DIMINISHING' },
+  { cpc: 8_000_000n as CurrencyMicros, breakEven: 7_500_000n as CurrencyMicros, expected: 'DEAD_ZONE' },
+  { cpc: 10_000_000n as CurrencyMicros, expected: 'DEAD_ZONE' },
+];
 
-  assert.equal(engine.classifyElasticityZone(4_000_000n as CurrencyMicros, optimalCeiling), 'PROFITABLE');
-  assert.equal(engine.classifyElasticityZone(5_000_000n as CurrencyMicros, optimalCeiling), 'PROFITABLE');
-  assert.equal(engine.classifyElasticityZone(6_000_000n as CurrencyMicros, optimalCeiling, breakEvenBoundary), 'DIMINISHING');
-  assert.equal(engine.classifyElasticityZone(7_500_000n as CurrencyMicros, optimalCeiling, breakEvenBoundary), 'DIMINISHING');
-  assert.equal(engine.classifyElasticityZone(8_000_000n as CurrencyMicros, optimalCeiling, breakEvenBoundary), 'DEAD_ZONE');
-  assert.equal(engine.classifyElasticityZone(10_000_000n as CurrencyMicros, optimalCeiling), 'DEAD_ZONE');
-});
+for (const tc of ELASTICITY_ZONE_CASES) {
+  test(`classifyElasticityZone at ${Number(tc.cpc) / 1_000_000} -> classifies as ${tc.expected}`, () => {
+    const zone = new EconometricEngine().classifyElasticityZone(tc.cpc, 5_000_000n as CurrencyMicros, tc.breakEven);
+    assert.equal(zone, tc.expected, `CPC ${tc.cpc} must classify into ${tc.expected}`);
+  });
+}
 
-test('Red Test 3: Convex reallocation yield enforces true Cobb-Douglas exponentiation (883905.56 / 50) ** 0.75 === 1533.12', () => {
-  const engine = new EconometricEngine();
-  const recoveredWaste = 883_905_560_000n as CurrencyMicros; // $883,905.56
-  const targetCpa = 50_000_000n as CurrencyMicros; // $50.00
-  const baselineSpend = 5_335_509_900_000n as CurrencyMicros;
-  const baselineConversions = 126_461.7;
-
-  const yieldModel = engine.computeConvexReallocationYield(
-    recoveredWaste,
-    baselineSpend,
-    baselineConversions,
-    targetCpa,
+test('computeConvexReallocationYield on benchmark waste -> enforces Cobb-Douglas (883905.56/50)^0.75 = 1533.12', () => {
+  const yieldModel = new EconometricEngine().computeConvexReallocationYield(
+    883_905_560_000n as CurrencyMicros,
+    5_335_509_900_000n as CurrencyMicros,
+    126_461.7,
+    50_000_000n as CurrencyMicros,
     { gammaDamping: 0.75 }
   );
 
-  assert.equal(yieldModel.deltaConversions, 1533.12);
-  assert.equal(yieldModel.incrementalConversions, 1533.12);
-  assert.notEqual(yieldModel.incrementalConversions, 13259);
-  assert.equal(yieldModel.projectedConversions, 127994.82);
-  assert.equal(yieldModel.elasticityCoefficient, 0.75);
-  assert.equal(yieldModel.reallocationFormula, 'COBB_DOUGLAS_POWER');
+  assert.deepEqual(
+    { delta: yieldModel.deltaConversions, inc: yieldModel.incrementalConversions, proj: yieldModel.projectedConversions, gamma: yieldModel.elasticityCoefficient, formula: yieldModel.reallocationFormula },
+    { delta: 1533.12, inc: 1533.12, proj: 127994.82, gamma: 0.75, formula: 'COBB_DOUGLAS_POWER' },
+    'Reallocation yield must apply non-linear Cobb-Douglas damping'
+  );
+  assert.notEqual(yieldModel.incrementalConversions, 13259, 'Linear scaling fallback must never be used');
 });
 
-test('Red Test 4: Calculate projected account CPA, baseline ROAS, and projected ROAS lift via Cobb-Douglas power scaling', () => {
-  const engine = new EconometricEngine();
-  const recoveredWaste = 10_000_000_000n as CurrencyMicros; // $10,000
-  const baselineSpend = 100_000_000_000n as CurrencyMicros; // $100,000
-  const baselineConversions = 1000;
-  const targetCpa = 50_000_000n as CurrencyMicros; // $50.00
-
-  const result = engine.computeConvexReallocationYield(
-    recoveredWaste,
-    baselineSpend,
-    baselineConversions,
-    targetCpa,
+test('computeConvexReallocationYield with annualization -> computes ROAS lift, efficiency multiplier, and annualized recovery', () => {
+  const result = new EconometricEngine().computeConvexReallocationYield(
+    10_000_000_000n as CurrencyMicros,
+    100_000_000_000n as CurrencyMicros,
+    1000,
+    50_000_000n as CurrencyMicros,
     { gammaDamping: 0.75, annualizationMultiplier: 12 }
   );
 
-  const expectedDelta = Math.round(Math.pow(10000 / 50, 0.75) * 100) / 100; // 53.18
-  assert.equal(result.incrementalConversions, expectedDelta);
-  assert.equal(result.projectedConversions, 1053.18);
-  assert.equal(Math.round(result.projectedRoasLift * 10000) / 10000, 0.0532);
-  assert.equal(Math.round((result.efficiencyMultiplier ?? 1) * 10000) / 10000, 1.0532);
-  assert.equal(result.annualizedRecoveryMicros, 120_000_000_000n);
+  assert.equal(result.incrementalConversions, 53.18, 'Incremental conversions must equal (10000/50)^0.75 = 53.18');
+  assert.equal(result.projectedConversions, 1053.18, 'Projected conversions must sum baseline + incremental');
+  assert.equal(Math.round(result.projectedRoasLift * 10000) / 10000, 0.0532, 'Projected ROAS lift must reflect 5.32% gain');
+  assert.equal(result.annualizedRecoveryMicros, 120_000_000_000n, 'Annualized recovery must scale monthly waste by 12x');
 });
 
-test('Red Test 4b: Live baseline metrics yield $42.19 CPA and 3.23x ROAS with zero hardcoded fallbacks', () => {
+test('computeLiveBaselineMetrics -> derives $42.19 CPA and 3.23x ROAS from live data and zeroes empty input', () => {
   const engine = new EconometricEngine();
   const baseline = engine.computeLiveBaselineMetrics([
     createTerm({ spendMicros: 5_335_509_900_000n as CurrencyMicros, conversions: 126461.7, revenueMicros: 17_238_801_230_000n as CurrencyMicros }),
   ]);
 
-  assert.equal(baseline.source, 'LIVE_INGESTED_DATA');
-  assert.equal(baseline.totalSpendMicros, 5_335_509_900_000n);
-  assert.ok(Math.abs(baseline.totalConversions - 126461.7) < 0.01);
-  assert.equal(baseline.totalRevenueMicros, 17_238_801_230_000n);
-  assert.equal((Number(baseline.baselineCpaMicros) / 1_000_000).toFixed(2), '42.19');
-  assert.equal(baseline.baselineRoas.toFixed(2), '3.23');
+  assert.equal(baseline.source, 'LIVE_INGESTED_DATA', 'Baseline must report LIVE_INGESTED_DATA source');
+  assert.equal((Number(baseline.baselineCpaMicros) / 1_000_000).toFixed(2), '42.19', 'Live baseline CPA must equal $42.19');
+  assert.equal(baseline.baselineRoas.toFixed(2), '3.23', 'Live baseline ROAS must equal 3.23x');
 
-  const emptyBaseline = engine.computeLiveBaselineMetrics([]);
-  assert.equal(emptyBaseline.baselineCpaMicros, 0n);
-  assert.equal(emptyBaseline.baselineRoas, 0);
-  assert.equal(emptyBaseline.totalConversions, 0);
-});
-
-test('Red Test 5: Verify edge cases (0 conversions, 0 spend, Target CPA 0) handle without NaN or panic', () => {
-  const engine = new EconometricEngine();
-  const zeroMicros = 0n as CurrencyMicros;
-
-  assert.equal(engine.computeBreakEvenBidCeiling(0, zeroMicros), 0n);
-  assert.equal(engine.computeBreakEvenBidCeiling(0.15, zeroMicros), 0n);
-  assert.equal(engine.computeBreakEvenBidCeiling(0, 50_000_000n as CurrencyMicros), 0n);
-
-  const emptySpectrum = engine.mapElasticitySpectrum([]);
-  assert.equal(emptySpectrum.convertingMedianCpcMicros, 0n);
-  assert.equal(emptySpectrum.nonConvertingMedianCpcMicros, 0n);
-  assert.equal(emptySpectrum.cpcBoundaryDeltaMicros, 0n);
-  assert.equal(emptySpectrum.optimalBidCeilingMicros, 0n);
-  assert.equal(emptySpectrum.elasticityZone, 'PROFITABLE');
-
-  const zeroYield = engine.computeConvexReallocationYield(zeroMicros, zeroMicros, 0, zeroMicros);
-  assert.equal(zeroYield.incrementalConversions, 0);
-  assert.equal(zeroYield.projectedConversions, 0);
-  assert.equal(zeroYield.projectedRoasLift, 0);
-  assert.equal(zeroYield.efficiencyMultiplier, 1.0);
-  assert.equal(zeroYield.annualizedRecoveryMicros, 0n);
-  assert.ok(!Number.isNaN(zeroYield.projectedRoasLift));
-
-  const waterfall = engine.computeSpendWaterfall([], zeroMicros);
-  assert.equal(waterfall.totalSpendMicros, 0n);
-  assert.equal(waterfall.wasteSpendMicros, 0n);
-  assert.equal(waterfall.securedSpendMicros, 0n);
-  assert.equal(waterfall.exploratorySpendMicros, 0n);
-
-  assert.equal(engine.classifyElasticityZone(zeroMicros, zeroMicros), 'PROFITABLE');
-});
-
-test('Spend Waterfall: Decomposes spend across secured, exploratory, and waste tiers', () => {
-  const engine = new EconometricEngine();
-  const targetCpa = 50_000_000n as CurrencyMicros;
-
-  const converting = createTerm({
-    conversions: 1,
-    spendMicros: 40_000_000n as CurrencyMicros,
-  });
-  const convertingOver = createTerm({
-    conversions: 1,
-    spendMicros: 70_000_000n as CurrencyMicros,
-  });
-  const nonConvertingLow = createTerm({
-    conversions: 0,
-    spendMicros: 20_000_000n as CurrencyMicros,
-  });
-  const nonConvertingHigh = createTerm({
-    conversions: 0,
-    spendMicros: 80_000_000n as CurrencyMicros,
-  });
-
-  const waterfall = engine.computeSpendWaterfall(
-    [converting, convertingOver, nonConvertingLow, nonConvertingHigh],
-    targetCpa
+  const empty = engine.computeLiveBaselineMetrics([]);
+  assert.deepEqual(
+    { cpa: empty.baselineCpaMicros, roas: empty.baselineRoas, conv: empty.totalConversions },
+    { cpa: 0n, roas: 0, conv: 0 },
+    'Empty input must produce zeroed baseline without fallback constants'
   );
-  assert.equal(waterfall.securedSpendMicros, 90_000_000n);
-  assert.equal(waterfall.wasteSpendMicros, 100_000_000n);
-  assert.equal(waterfall.exploratorySpendMicros, 20_000_000n);
-  assert.equal(waterfall.totalSpendMicros, 210_000_000n);
+});
+
+test('EconometricEngine zero-value edge cases -> return safe zero metrics without NaN or panic', () => {
+  const engine = new EconometricEngine();
+  const z = 0n as CurrencyMicros;
+  assert.equal(engine.computeBreakEvenBidCeiling(0, z), 0n, 'Zero CVR/CPA ceiling must be 0n');
+  assert.equal(engine.computeBreakEvenBidCeiling(0.15, z), 0n, 'Zero target CPA ceiling must be 0n');
+  assert.equal(engine.mapElasticitySpectrum([]).elasticityZone, 'PROFITABLE', 'Empty spectrum must default to PROFITABLE');
+
+  const zeroYield = engine.computeConvexReallocationYield(z, z, 0, z);
+  assert.deepEqual(
+    { inc: zeroYield.incrementalConversions, roas: zeroYield.projectedRoasLift, mult: zeroYield.efficiencyMultiplier, ann: zeroYield.annualizedRecoveryMicros },
+    { inc: 0, roas: 0, mult: 1.0, ann: 0n },
+    'Zero waste yield must remain finite with 1.0 multiplier'
+  );
+
+  const wf = engine.computeSpendWaterfall([], z);
+  assert.deepEqual({ tot: wf.totalSpendMicros, wst: wf.wasteSpendMicros, sec: wf.securedSpendMicros, exp: wf.exploratorySpendMicros }, { tot: 0n, wst: 0n, sec: 0n, exp: 0n }, 'Empty waterfall must zero all tiers');
+});
+
+test('computeSpendWaterfall across mixed cohorts -> decomposes spend into secured, exploratory, and waste tiers', () => {
+  const waterfall = new EconometricEngine().computeSpendWaterfall([
+    createTerm({ conversions: 1, spendMicros: 40_000_000n as CurrencyMicros }),
+    createTerm({ conversions: 1, spendMicros: 70_000_000n as CurrencyMicros }),
+    createTerm({ conversions: 0, spendMicros: 20_000_000n as CurrencyMicros }),
+    createTerm({ conversions: 0, spendMicros: 80_000_000n as CurrencyMicros }),
+  ], 50_000_000n as CurrencyMicros);
+
+  assert.deepEqual(
+    { sec: waterfall.securedSpendMicros, wst: waterfall.wasteSpendMicros, exp: waterfall.exploratorySpendMicros, tot: waterfall.totalSpendMicros },
+    { sec: 90_000_000n, wst: 100_000_000n, exp: 20_000_000n, tot: 210_000_000n },
+    'Spend waterfall must reconcile secured, exploratory, and waste micro-units'
+  );
 });

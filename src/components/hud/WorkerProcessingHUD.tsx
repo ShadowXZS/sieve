@@ -65,12 +65,12 @@ export const WorkerProcessingHUD: React.FC<WorkerProcessingHUDProps> = ({
               <span className="text-xs font-semibold text-zinc-100 truncate">
                 WebAssembly Worker Engine
               </span>
-              <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-emerald-400 border border-zinc-700/60">
+              <span className="px-1.5 py-0.5 rounded text-xs font-mono bg-zinc-800 text-emerald-400 border border-zinc-700/60">
                 SIMD Pointers
               </span>
             </div>
 
-            <div className="flex items-center gap-3 mt-1 text-[11px] text-zinc-400 font-mono tabular-nums">
+            <div className="flex items-center gap-3 mt-1 text-xs text-zinc-400 font-mono tabular-nums">
               <span className="flex items-center gap-1">
                 <Cpu className="w-3 h-3 text-indigo-400 shrink-0" />
                 <span>
@@ -124,7 +124,7 @@ export const WorkerProcessingHUD: React.FC<WorkerProcessingHUDProps> = ({
                   type="button"
                   data-testid="clear-dataset-btn"
                   onClick={onClearDataset}
-                  className="flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-semibold bg-zinc-800 hover:bg-rose-950/60 text-zinc-300 hover:text-rose-300 border border-zinc-700 hover:border-rose-800/60 transition-all duration-150 ease-out active:scale-95 shadow-sm"
+                  className="flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-semibold bg-zinc-800 hover:bg-rose-950/60 text-zinc-300 hover:text-rose-300 border border-zinc-700 hover:border-rose-800/60 transition-all duration-150 ease-out active:scale-95 shadow-sm"
                   title="Clear current dataset and release memory"
                 >
                   <RotateCcw className="w-3 h-3 text-rose-400" />
@@ -146,7 +146,7 @@ export const WorkerProcessingHUD: React.FC<WorkerProcessingHUDProps> = ({
             />
           </div>
 
-          <div className="flex items-center justify-between text-[10px] text-zinc-500 font-mono tabular-nums mt-1">
+          <div className="flex items-center justify-between text-xs text-zinc-500 font-mono tabular-nums mt-1">
             <span className="flex items-center gap-1">
               <Database className="w-3 h-3 text-emerald-500/70" />
               <span>Dexie Storage Tier Active</span>

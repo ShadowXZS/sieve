@@ -1,15 +1,3 @@
-/**
- * Sieve Privacy & Encrypted Vault E2E Security Suite (Phase 8)
- *
- * Verifies:
- * 1. AES-GCM-256 encryption roundtrip with PBKDF2 (SHA-256, 100,000 iterations, 96-bit IV)
- * 2. Absolute zero-telemetry network integrity audit
- * 3. Session cryptographic SHA-256 audit proof generation
- * 4. Local File System Access API client-side backup mirroring (.sievevault)
- * 5. Cross-session SHA-256 deduplication across restored .sievevault backups & absence of S3/cloud sync
- * 6. PrivacyBadgeModal rendering cryptographic proofs and brand integration
- */
-
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -17,8 +5,6 @@ import path from 'node:path';
 import 'fake-indexeddb/auto';
 import React from 'react';
 import { render, screen, cleanup } from '@testing-library/react';
-
-// Modules to be implemented in Step 2:
 import {
   exportVaultToBuffer,
   importVaultFromBuffer,
@@ -39,15 +25,10 @@ import { HistoryRepository } from '../../src/storage/repositories/history.repo.t
 import { PrivacyBadgeModal } from '../../src/components/privacy/PrivacyBadgeModal.tsx';
 import { createSieveDatabase } from '../../src/storage/db.ts';
 
-// ---------------------------------------------------------------------------
-// 1. AES-GCM-256 Cryptographic Vault Backup & Restoration
-// ---------------------------------------------------------------------------
-test('AES-GCM-256 Vault: Enforces PBKDF2 100,000 iterations, 96-bit IV, and rejection on incorrect passphrase', async () => {
-  // Constant assertions
-  assert.strictEqual(PBKDF2_ITERATIONS, 100000, 'PBKDF2 must use exactly 100,000 iterations');
-  assert.strictEqual(VAULT_MAGIC_HEADER, 'SIEV_VAULT_V1', 'Vault must begin with SIEV_VAULT_V1 magic identifier');
+test('exportVaultToBuffer & importVaultFromBuffer -> enforces AES-GCM-256 roundtrip and rejects bad passphrase/tampering', async () => {
+  assert.strictEqual(PBKDF2_ITERATIONS, 100000, 'PBKDF2 must use 100,000 iterations');
+  assert.strictEqual(VAULT_MAGIC_HEADER, 'SIEV_VAULT_V1', 'Vault must start with SIEV_VAULT_V1 header');
 
-  // Prepare sample IndexedDB state
   const testDb = createSieveDatabase(`test-vault-source-${Date.now()}`);
   const sampleSession = {
     sessionId: 'session_crypto_audit_01',
@@ -88,35 +69,30 @@ test('AES-GCM-256 Vault: Enforces PBKDF2 100,000 iterations, 96-bit IV, and reje
   const passphrase = 'SuperSecretClientKey!2026';
   const wrongPassphrase = 'IncorrectPassword!2026';
 
-  // 1. Export encrypted vault buffer
   const encryptedBuffer = await exportVaultToBuffer(testDb, passphrase);
-  assert.ok(encryptedBuffer instanceof Uint8Array, 'Export must return a Uint8Array');
-  assert.ok(encryptedBuffer.byteLength > 64, 'Encrypted buffer must contain header, salt, IV, and ciphertext');
+  assert.ok(encryptedBuffer instanceof Uint8Array, 'Export must return Uint8Array');
+  assert.ok(encryptedBuffer.byteLength > 64, 'Encrypted buffer must include header, salt, IV, and ciphertext');
+  assert.strictEqual(
+    new TextDecoder().decode(encryptedBuffer.slice(0, 13)),
+    'SIEV_VAULT_V1',
+    'Encrypted header must match SIEV_VAULT_V1'
+  );
 
-  // Verify header magic bytes
-  const headerText = new TextDecoder().decode(encryptedBuffer.slice(0, 13));
-  assert.strictEqual(headerText, 'SIEV_VAULT_V1', 'Encrypted file header must match SIEV_VAULT_V1');
-
-  // 2. Attempt decryption with incorrect passphrase -> MUST reject
   await assert.rejects(
     async () => {
       const restoreDb = createSieveDatabase(`test-vault-fail-${Date.now()}`);
       await importVaultFromBuffer(encryptedBuffer, wrongPassphrase, restoreDb);
     },
-    (err: Error) => {
-      return (
-        err.message.includes('Authentication failed') ||
-        err.message.includes('Decryption failed') ||
-        err.name === 'OperationError' ||
-        err.message.toLowerCase().includes('passphrase')
-      );
-    },
-    'Decryption with incorrect passphrase must throw an authentication failure'
+    (err: Error) =>
+      err.message.includes('Authentication failed') ||
+      err.message.includes('Decryption failed') ||
+      err.name === 'OperationError' ||
+      err.message.toLowerCase().includes('passphrase'),
+    'Wrong passphrase must throw authentication failure'
   );
 
-  // 3. Attempt decryption with tampered ciphertext -> MUST reject (GCM authentication tag verification)
   const tamperedBuffer = new Uint8Array(encryptedBuffer);
-  tamperedBuffer[tamperedBuffer.length - 5] ^= 0xff; // Flip bits in ciphertext
+  tamperedBuffer[tamperedBuffer.length - 5] ^= 0xff;
   await assert.rejects(
     async () => {
       const restoreDb = createSieveDatabase(`test-vault-tampered-${Date.now()}`);
@@ -125,59 +101,35 @@ test('AES-GCM-256 Vault: Enforces PBKDF2 100,000 iterations, 96-bit IV, and reje
     'Tampered ciphertext must fail GCM tag verification'
   );
 
-  // 4. Successful decryption with correct passphrase -> restores exact IndexedDB state
   const restoreDb = createSieveDatabase(`test-vault-restored-${Date.now()}`);
-  const restoredPayload: SieveVaultPayload = await importVaultFromBuffer(
-    encryptedBuffer,
-    passphrase,
-    restoreDb
-  );
-
+  const restoredPayload: SieveVaultPayload = await importVaultFromBuffer(encryptedBuffer, passphrase, restoreDb);
   assert.ok(restoredPayload, 'Restored payload must be defined');
-  assert.strictEqual(restoredPayload.sessions.length, 1);
-  assert.strictEqual(restoredPayload.exclusions.length, 2);
+  assert.strictEqual(restoredPayload.sessions.length, 1, 'Must restore 1 session');
+  assert.strictEqual(restoredPayload.exclusions.length, 2, 'Must restore 2 exclusions');
 
   const persistedSession = await restoreDb.sessions.get('session_crypto_audit_01');
-  assert.deepStrictEqual(persistedSession, sampleSession, 'Restored session must strictly match original');
-
+  assert.deepStrictEqual(persistedSession, sampleSession, 'Restored session must match original');
   const persistedExclusion = await restoreDb.exclusions.get(sampleExclusions[0].sha256Hash);
-  assert.deepStrictEqual(persistedExclusion, sampleExclusions[0], 'Restored exclusions must strictly match original');
+  assert.deepStrictEqual(persistedExclusion, sampleExclusions[0], 'Restored exclusion must match original');
 });
 
-// ---------------------------------------------------------------------------
-// 2. Zero-Telemetry Network Integrity Audit
-// ---------------------------------------------------------------------------
-test('Zero-Telemetry Network Audit: Network interceptor asserts 0 network dispatches during execution', async () => {
+test('PrivacyMonitor during client-side hashing -> emits 0 outbound dispatches and blocks external fetch', async () => {
   const monitor = new PrivacyMonitor();
   monitor.start();
 
   try {
-    // Perform compute-intensive client-side operations:
-    // Hashing, state changes, synthetic N-Gram processing
     const sampleKeywords = ['running shoes discount', 'cheap travel flight', 'free vpn login'];
     const hashes: string[] = [];
 
     for (const kw of sampleKeywords) {
-      const enc = new TextEncoder().encode(kw);
-      const digest = await crypto.subtle.digest('SHA-256', enc);
-      const hex = Array.from(new Uint8Array(digest))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('');
-      hashes.push(hex);
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(kw));
+      hashes.push(Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join(''));
     }
 
-    assert.strictEqual(hashes.length, 3);
+    assert.strictEqual(hashes.length, 3, 'Must hash all 3 sample keywords locally');
+    assert.strictEqual(monitor.getDispatches().length, 0, 'Zero network requests may dispatch during local hashing');
+    assert.strictEqual(monitor.isZeroTelemetryCompliant(), true, 'Zero-telemetry flag must be true');
 
-    // Verify 0 network requests dispatched
-    const dispatches = monitor.getDispatches();
-    assert.strictEqual(
-      dispatches.length,
-      0,
-      'Absolute Zero-Telemetry violation: Network requests were intercepted during analytical operation'
-    );
-    assert.strictEqual(monitor.isZeroTelemetryCompliant(), true);
-
-    // If an unauthorized network request is attempted, interceptor blocks and records it
     await assert.rejects(
       async () => {
         await fetch('https://analytics.thirdparty.com/track', {
@@ -186,19 +138,16 @@ test('Zero-Telemetry Network Audit: Network interceptor asserts 0 network dispat
         });
       },
       (err: Error) => err.message.includes('Zero-Telemetry policy blocked'),
-      'Strict CSP/PrivacyMonitor must block unauthorized external HTTP requests'
+      'PrivacyMonitor must block unauthorized external HTTP requests'
     );
 
-    assert.strictEqual(monitor.getDispatches().length, 1, 'Blocked unauthorized dispatch recorded');
+    assert.strictEqual(monitor.getDispatches().length, 1, 'Blocked dispatch must be logged');
   } finally {
     monitor.stop();
   }
 });
 
-// ---------------------------------------------------------------------------
-// 3. Session Cryptographic Verification Proof Hash
-// ---------------------------------------------------------------------------
-test('Session Verification: Computes deterministic SHA-256 audit proof hash across session state', async () => {
+test('generateSessionAuditHash -> produces deterministic 64-char SHA-256 digest sensitive to mutations', async () => {
   const sessionState: SessionAuditState = {
     sessionId: 'session_audit_alpha',
     timestamp: 1700005000000,
@@ -214,42 +163,30 @@ test('Session Verification: Computes deterministic SHA-256 audit proof hash acro
 
   assert.strictEqual(typeof hash1, 'string', 'Audit proof must be a string');
   assert.strictEqual(hash1.length, 64, 'SHA-256 audit proof must be 64 hex characters');
-  assert.strictEqual(hash1, hash2, 'Deterministic state must generate identical SHA-256 proof hash');
+  assert.strictEqual(hash1, hash2, 'Identical state must produce identical SHA-256 proof hash');
 
-  // Mutating any parameter must yield a completely different proof hash
-  const mutatedState: SessionAuditState = {
-    ...sessionState,
-    totalWasteRecovered: 8740.26, // 1 cent difference
-  };
-  const hashMutated = await generateSessionAuditHash(mutatedState);
-  assert.notStrictEqual(hash1, hashMutated, 'Altered session state must change cryptographic audit proof');
+  const hashMutated = await generateSessionAuditHash({ ...sessionState, totalWasteRecovered: 8740.26 });
+  assert.notStrictEqual(hash1, hashMutated, 'Altered state must change cryptographic audit proof');
 });
 
-// ---------------------------------------------------------------------------
-// 4. Client-Side File System Access API Backup Mirroring
-// ---------------------------------------------------------------------------
-test('File System Sync: Mirror encrypted .sievevault backups using client-side directory handles', async () => {
+test('syncVaultToLocalDirectory -> writes .sievevault bytes through directory handle and closes stream', async () => {
   let createdFileName = '';
   let writtenData: Uint8Array | null = null;
   let streamClosed = false;
 
-  const mockWritable = {
-    write: async (chunk: any) => {
-      writtenData = new Uint8Array(chunk);
-    },
-    close: async () => {
-      streamClosed = true;
-    },
-  };
-
-  const mockFileHandle = {
-    createWritable: async () => mockWritable,
-  };
-
   const mockDirectoryHandle: MockDirectoryHandle = {
-    getFileHandle: async (name: string, options?: { create?: boolean }) => {
+    getFileHandle: async (name: string) => {
       createdFileName = name;
-      return mockFileHandle as any;
+      return {
+        createWritable: async () => ({
+          write: async (chunk: any) => {
+            writtenData = new Uint8Array(chunk);
+          },
+          close: async () => {
+            streamClosed = true;
+          },
+        }),
+      } as any;
     },
   };
 
@@ -258,17 +195,14 @@ test('File System Sync: Mirror encrypted .sievevault backups using client-side d
 
   const result = await syncVaultToLocalDirectory(mockDirectoryHandle as any, filename, samplePayload);
 
-  assert.strictEqual(result.success, true);
+  assert.strictEqual(result.success, true, 'Sync operation must report success=true');
   assert.strictEqual(createdFileName, filename, 'Target filename must match requested .sievevault name');
   assert.ok(createdFileName.endsWith('.sievevault'), 'Backup filename must enforce .sievevault extension');
-  assert.deepStrictEqual(writtenData, samplePayload, 'Written data must match encrypted vault payload');
-  assert.strictEqual(streamClosed, true, 'Writable file stream must be cleanly closed');
+  assert.deepStrictEqual(writtenData, samplePayload, 'Written bytes must match vault payload');
+  assert.strictEqual(streamClosed, true, 'Writable file stream must be closed');
 });
 
-// ---------------------------------------------------------------------------
-// 5. Local-Only Air-Gap: Zero S3 Sync & Cross-Session Vault Deduplication
-// ---------------------------------------------------------------------------
-test('Air-Gapped Local Vault Roundtrip: Zero S3 module and cross-session SHA-256 deduplication after .sievevault restore', async () => {
+test('Local Air-Gapped Vault Roundtrip -> verifies filesystem-only sync and cross-session delta after restore', async () => {
   const syncFiles = fs.readdirSync(path.resolve(process.cwd(), 'src/sync'));
   assert.deepStrictEqual(syncFiles, ['filesystem.ts'], 'src/sync must contain only local filesystem sync');
 
@@ -299,7 +233,6 @@ test('Air-Gapped Local Vault Roundtrip: Zero S3 module and cross-session SHA-256
     ]);
 
     const encryptedVault = await exportVaultToBuffer(sourceDb, passphrase);
-    // Use a subarray view to verify offset/length handling in syncVaultToLocalDirectory
     const padded = new Uint8Array(encryptedVault.byteLength + 8);
     padded.set(encryptedVault, 4);
     const slicedView = padded.subarray(4, 4 + encryptedVault.byteLength);
@@ -317,14 +250,13 @@ test('Air-Gapped Local Vault Roundtrip: Zero S3 module and cross-session SHA-256
     };
 
     const syncResult = await syncVaultToLocalDirectory(mockDir, 'local_audit_backup', slicedView);
-    assert.strictEqual(syncResult.success, true);
-    assert.strictEqual(syncResult.filename, 'local_audit_backup.sievevault');
-    assert.strictEqual(syncResult.bytesWritten, encryptedVault.byteLength);
-    assert.strictEqual(persistedChunks.length, 1);
+    assert.strictEqual(syncResult.success, true, 'Local sync must succeed');
+    assert.strictEqual(syncResult.filename, 'local_audit_backup.sievevault', 'Filename must append .sievevault');
+    assert.strictEqual(syncResult.bytesWritten, encryptedVault.byteLength, 'Written byte count must match payload length');
+    assert.strictEqual(persistedChunks.length, 1, 'Should write single chunk');
     const persistedBytes = persistedChunks[0];
-    assert.strictEqual(persistedBytes.byteLength, encryptedVault.byteLength);
+    assert.strictEqual(persistedBytes.byteLength, encryptedVault.byteLength, 'Persisted chunk length must match encryptedVault');
 
-    // Restore from local .sievevault bytes into a fresh IndexedDB and run cross-session delta
     await importVaultFromBuffer(persistedBytes, passphrase, restoredDb);
     const restoredRepo = new HistoryRepository(restoredDb);
 
@@ -351,21 +283,17 @@ test('Air-Gapped Local Vault Roundtrip: Zero S3 module and cross-session SHA-256
     );
 
     assert.strictEqual(delta.previouslyExcluded.length, 1, 'Restored .sievevault must deduplicate Session 1 exclusion');
-    assert.strictEqual(delta.previouslyExcluded[0].stored.sessionId, 'vault_session_01');
-    assert.strictEqual(delta.newlyDiscovered.length, 1, 'New term must be classified as newly discovered');
-    assert.strictEqual(delta.newlyDiscovered[0].rule.keyword, 'salary internship unpaid');
+    assert.strictEqual(delta.previouslyExcluded[0].stored.sessionId, 'vault_session_01', 'Stored session ID must match');
+    assert.strictEqual(delta.newlyDiscovered.length, 1, 'New term must classify as newly discovered');
+    assert.strictEqual(delta.newlyDiscovered[0].rule.keyword, 'salary internship unpaid', 'New rule keyword must match');
   } finally {
     await sourceDb.delete();
     await restoredDb.delete();
   }
 });
 
-// ---------------------------------------------------------------------------
-// 6. PrivacyBadgeModal UI Component Proof Rendering
-// ---------------------------------------------------------------------------
-test('PrivacyBadgeModal: Renders cryptographic audit proof, zero-telemetry badge, and brand asset', () => {
+test('PrivacyBadgeModal when open -> renders audit proof, zero-telemetry badge, and SVG logo', () => {
   cleanup();
-
   const mockProofHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
   render(
@@ -378,21 +306,15 @@ test('PrivacyBadgeModal: Renders cryptographic audit proof, zero-telemetry badge
     })
   );
 
-  // 1. Verify modal title and Zero-Telemetry affirmation
   const title = screen.getByRole('heading', { level: 2 });
-  assert.ok(title.textContent?.includes('Privacy & Cryptographic Audit Proof'));
+  assert.ok(title.textContent?.includes('Privacy & Cryptographic Audit Proof'), 'Modal title must be visible');
+  assert.ok(screen.getByText(new RegExp(mockProofHash.slice(0, 16))), 'Audit proof digest prefix must render');
+  assert.ok(screen.getByText(/100% Client-Side/i), 'Client-side assurance badge must render');
+  assert.ok(screen.getByText(/0 Telemetry Packets Dispatched/i), 'Zero telemetry packet badge must render');
 
-  // 2. Verify audit hash presence
-  assert.ok(screen.getByText(new RegExp(mockProofHash.slice(0, 16))));
-
-  // 3. Verify zero-telemetry status badge
-  assert.ok(screen.getByText(/100% Client-Side/i));
-  assert.ok(screen.getByText(/0 Telemetry Packets Dispatched/i));
-
-  // 4. Verify presence of Sieve brand logo
   const logo = screen.getByAltText(/Sieve Vector Logo/i);
-  assert.ok(logo);
-  assert.strictEqual(logo.getAttribute('src'), '/sieve.svg');
+  assert.ok(logo, 'Brand SVG logo must be rendered');
+  assert.strictEqual(logo.getAttribute('src'), '/sieve.svg', 'Logo src must reference /sieve.svg');
 
   cleanup();
 });

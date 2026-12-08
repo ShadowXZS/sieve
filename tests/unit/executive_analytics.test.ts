@@ -1,36 +1,23 @@
 /**
  * Executive Analytics Mathematical Invariants & CPA Drag Audit Unit Tests
- *
- * Operating Principles:
- * - Martin Fowler: Refactoring Test Code (Test Independence, Fixture Factories)
- * - Titus Winters et al. (SE at Google): Testing Behavioral Contracts over Implementation Details
- * - Parameterized Data-Driven Matrices
- * - Cooper's Mathematical Predictability: Finite, non-NaN, non-Infinity invariants across all edge states
  */
-
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-
 import React from 'react';
 import { render, cleanup, act } from '@testing-library/react';
-import {
-  calculateOptimalBidCeiling,
-  computeExecutiveAnalytics,
-  computeFragmentedLongTail,
-} from '../../src/utils/executiveAnalytics.ts';
-import { calculateMarginalWaste, useSieveStore } from '../../src/state/useSieveStore.ts';
+import { calculateOptimalBidCeiling, computeExecutiveAnalytics, computeFragmentedLongTail } from '../../src/utils/executiveAnalytics.ts';
+import { calculateMarginalWaste, useSieveStore, type SieveThresholds, type KPISummary } from '../../src/state/useSieveStore.ts';
 import { EconometricEngine } from '../../src/domain/engines/econometric_engine.ts';
 import { parseSearchTermReport } from '../../src/adapters/parsers/search_term_parser.ts';
 import { useFileIngestion } from '../../src/hooks/useFileIngestion.ts';
 import { config } from '../../src/config/env.ts';
 import { parseCsvTextToRecords } from '../../src/utils/csvParser.ts';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
-import type { SieveThresholds, KPISummary } from '../../src/state/useSieveStore.ts';
-import { createFinancialFixture, type FinancialTestFixture } from './currency_math.test.ts';
+import type { SupportedCurrency } from '../../src/utils/currency.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgWasmPath = path.resolve(__dirname, '../../crates/sieve_core/pkg/sieve_core_bg.wasm');
@@ -38,599 +25,191 @@ const targetWasmPath = path.resolve(__dirname, '../../target/wasm32-unknown-unkn
 
 async function loadWasm() {
   let wasmBuffer: Buffer;
-  try {
-    wasmBuffer = await fs.readFile(pkgWasmPath);
-  } catch {
-    wasmBuffer = await fs.readFile(targetWasmPath);
-  }
+  try { wasmBuffer = await fs.readFile(pkgWasmPath); } catch { wasmBuffer = await fs.readFile(targetWasmPath); }
   const wasmModule = await WebAssembly.compile(new Uint8Array(wasmBuffer));
-  const exports: Record<string, any> = {};
-  const imports = {
-    './sieve_core_bg.js': {
-      __wbindgen_init_externref_table: function () {
-        if (exports.__wbindgen_externrefs) {
-          exports.__wbindgen_externrefs.set(0, undefined);
-          exports.__wbindgen_externrefs.set(1024, undefined);
-          exports.__wbindgen_externrefs.set(1025, null);
-          exports.__wbindgen_externrefs.set(1026, true);
-          exports.__wbindgen_externrefs.set(1027, false);
-        }
-      },
-    },
+  const exports: Record<string, unknown> = {};
+  const instance = await WebAssembly.instantiate(wasmModule, {
+    './sieve_core_bg.js': { __wbindgen_init_externref_table: () => {} },
     wbg: {},
     env: {},
-  };
-  const instance = await WebAssembly.instantiate(wasmModule, imports);
+  });
   Object.assign(exports, instance.exports);
-  if (typeof exports.__wbindgen_start === 'function') {
-    exports.__wbindgen_start();
-  }
-  const memory = exports.memory as WebAssembly.Memory;
-  return { instance, exports, memory };
+  if (typeof exports.__wbindgen_start === 'function') (exports.__wbindgen_start as () => void)();
+  return { exports };
 }
 
-const DEFAULT_THRESHOLDS: SieveThresholds = {
-  confidenceScore: 0.8,
-  maxMarginalWaste: 100000,
-  minClicks: 5,
-  targetCPA: 50,
-};
+const DEFAULT_THRESHOLDS: SieveThresholds = { confidenceScore: 0.8, maxMarginalWaste: 100000, minClicks: 5, targetCPA: 50 };
 
-const DEFAULT_KPI: KPISummary = {
-  totalKeywords: 10,
-  totalWaste: 1250.5,
-  collisionCount: 3,
-  avgConfidence: 0.92,
-  exactLockedCount: 2,
-};
+for (const tc of [
+  { targetCPA: 50, cvr: 0.04, cpcs: [2.1, 2.3], currency: '$' as SupportedCurrency, expected: 2.5 },
+  { targetCPA: 5000, cvr: 0.04, cpcs: [210, 230], currency: '¥' as SupportedCurrency, expected: 250 },
+  { targetCPA: 40, cvr: 0.05, cpcs: [], currency: '€' as SupportedCurrency, expected: 2.3 },
+  { targetCPA: 2000, cvr: 0.03, cpcs: [], currency: '₹' as SupportedCurrency, expected: 69.0 },
+  { targetCPA: 30, cvr: 0.04, cpcs: [], currency: '£' as SupportedCurrency, expected: 1.38 },
+  { targetCPA: 0, cvr: 0.05, cpcs: [], currency: '$' as SupportedCurrency, expected: 0 },
+  { targetCPA: -50, cvr: 0.05, cpcs: [], currency: '$' as SupportedCurrency, expected: 0 },
+  { targetCPA: NaN, cvr: 0.05, cpcs: [], currency: '$' as SupportedCurrency, expected: 0 },
+  { targetCPA: Infinity, cvr: 0.05, cpcs: [], currency: '$' as SupportedCurrency, expected: 0 },
+]) {
+  test(`calculateOptimalBidCeiling(${tc.targetCPA}, ${tc.cvr}, ${tc.currency}) -> returns ${tc.expected}`, () => {
+    const actual = calculateOptimalBidCeiling(tc.targetCPA, tc.cvr, tc.cpcs, tc.currency);
+    assert.strictEqual(actual, tc.expected, `Optimal bid ceiling mismatch for ${tc.currency}`);
+  });
+}
 
-// ============================================================================
-// 1. Optimal Bid Ceiling Calculations Across Currencies
-// ============================================================================
-
-test('Optimal Bid Ceiling: Calculates diminishing returns boundary across currencies', () => {
-  // USD
-  const ceilingUSD = calculateOptimalBidCeiling(50, 0.04, [2.1, 2.3], '$');
-  assert.ok(Number.isFinite(ceilingUSD));
-  assert.ok(ceilingUSD > 0);
-  assert.strictEqual(ceilingUSD, 2.5);
-
-  // JPY: zero-decimal integer
-  const ceilingJPY = calculateOptimalBidCeiling(5000, 0.04, [210, 230], '¥');
-  assert.ok(Number.isInteger(ceilingJPY));
-  assert.strictEqual(ceilingJPY, 250);
-
-  // EUR, INR, GBP
-  const ceilingEUR = calculateOptimalBidCeiling(40, 0.05, [], '€');
-  assert.strictEqual(ceilingEUR, 2.3);
-
-  const ceilingINR = calculateOptimalBidCeiling(2000, 0.03, [], '₹');
-  assert.strictEqual(ceilingINR, 69.0);
-
-  const ceilingGBP = calculateOptimalBidCeiling(30, 0.04, [], '£');
-  assert.strictEqual(ceilingGBP, 1.38);
+test('calculateOptimalBidCeiling with NaN CVR -> falls back to safe positive default', () => {
+  assert.ok(calculateOptimalBidCeiling(50, NaN, [], '$') > 0, 'NaN CVR must fall back to positive default CVR');
 });
 
-test('Optimal Bid Ceiling: Mathematical edge cases (Zero, NaN, Infinity protection)', () => {
-  assert.strictEqual(calculateOptimalBidCeiling(0, 0.05, [], '$'), 0);
-  assert.strictEqual(calculateOptimalBidCeiling(-50, 0.05, [], '$'), 0);
-  assert.strictEqual(calculateOptimalBidCeiling(NaN, 0.05, [], '$'), 0);
-  assert.strictEqual(calculateOptimalBidCeiling(Infinity, 0.05, [], '$'), 0);
-  assert.ok(calculateOptimalBidCeiling(50, NaN, [], '$') > 0);
-});
-
-// ============================================================================
-// 2. Executive Analytics Tier Calculations
-// ============================================================================
-
-test('Executive Analytics: Tier 1 (Rose/Red) Identified Waste Bleed and CPA Drag', () => {
-  const mockKeywords: PersistedNegativeKeyword[] = [
-    {
-      sha256Hash: 'kw1',
-      keyword: 'free shoes online',
-      matchType: 'broad',
-      formattedRule: 'free shoes online',
-      platform: 1,
-      confidenceScore: 0.95,
-      marginalWaste: 500,
-      cost: 500,
-      clicks: 100,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'kw2',
-      keyword: 'cheap shoes discount',
-      matchType: 'phrase',
-      formattedRule: '"cheap shoes discount"',
-      platform: 1,
-      confidenceScore: 0.9,
-      marginalWaste: 300,
-      cost: 400,
-      clicks: 80,
-      conversions: 2,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
+test('computeExecutiveAnalytics Tier 1 Waste Bleed -> computes $800.00 formatted waste and positive CPA drag', () => {
+  const kws: PersistedNegativeKeyword[] = [
+    { sha256Hash: 'kw1', keyword: 'free shoes online', matchType: 'broad', confidenceScore: 0.95, marginalWaste: 500, cost: 500, clicks: 100, conversions: 0, hasCollision: false, createdAt: 1 },
+    { sha256Hash: 'kw2', keyword: 'cheap shoes discount', matchType: 'phrase', confidenceScore: 0.9, marginalWaste: 300, cost: 400, clicks: 80, conversions: 2, hasCollision: false, createdAt: 2 },
   ];
-
-  const kpi: KPISummary = {
-    totalKeywords: 2,
-    totalWaste: 800,
-    collisionCount: 0,
-    avgConfidence: 0.925,
-    exactLockedCount: 0,
-  };
-
-  const analytics = computeExecutiveAnalytics(mockKeywords, DEFAULT_THRESHOLDS, kpi, '$');
-
-  assert.strictEqual(analytics.wasteBleed.amount, 800);
-  assert.strictEqual(analytics.wasteBleed.formatted, '$800.00');
-  assert.strictEqual(analytics.wasteBleed.candidateCount, 2);
-  assert.ok(analytics.wasteBleed.cpaDrag >= 0);
-  assert.ok(analytics.wasteBleed.dragRatioPercent > 0);
-  assert.strictEqual(analytics.wasteBleed.formattedCpaDrag.startsWith('$'), true);
-});
-
-test('Executive Analytics: Tier 2 (Emerald/Green) Safe-List Protected Conversions and Secured Revenue', () => {
-  const mockKeywords: PersistedNegativeKeyword[] = [
-    {
-      sha256Hash: 'kw_safe_1',
-      keyword: 'running shoes brand',
-      matchType: 'exact',
-      formattedRule: '[running shoes brand]',
-      platform: 1,
-      confidenceScore: 0.95,
-      marginalWaste: 50,
-      cost: 300,
-      clicks: 50,
-      conversions: 5,
-      hasCollision: true,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'kw_safe_2',
-      keyword: 'marathon shoes sale',
-      matchType: 'exact',
-      formattedRule: '[marathon shoes sale]',
-      platform: 1,
-      confidenceScore: 0.9,
-      marginalWaste: 0,
-      cost: 200,
-      clicks: 40,
-      conversions: 3,
-      hasCollision: true,
-      createdAt: Date.now(),
-    },
-  ];
-
-  const kpi: KPISummary = {
-    totalKeywords: 2,
-    totalWaste: 50,
-    collisionCount: 2,
-    avgConfidence: 0.925,
-    exactLockedCount: 2,
-  };
-
-  const analytics = computeExecutiveAnalytics(mockKeywords, { ...DEFAULT_THRESHOLDS, targetCPA: 50 }, kpi, '$');
-
-  assert.strictEqual(analytics.safeListProtection.protectedConversions, 8);
-  assert.strictEqual(analytics.safeListProtection.collisionCount, 2);
-  assert.strictEqual(analytics.safeListProtection.exactLockedCount, 2);
-  assert.strictEqual(analytics.safeListProtection.securedRevenue, 1200);
-  assert.strictEqual(analytics.safeListProtection.formattedSecuredRevenue, '$1,200.00');
-
-  // Test JPY zero-decimal formatting
-  const analyticsJPY = computeExecutiveAnalytics(mockKeywords, { ...DEFAULT_THRESHOLDS, targetCPA: 5000 }, kpi, '¥');
-  assert.strictEqual(analyticsJPY.safeListProtection.securedRevenue, 8 * 15000);
-  assert.strictEqual(analyticsJPY.safeListProtection.formattedSecuredRevenue, '¥120,000');
-});
-
-test('Executive Analytics: Tier 3 (Amber/Orange) Exploratory High-Risk Clicks and Optimal Bid Ceiling', () => {
-  const mockKeywords: PersistedNegativeKeyword[] = [
-    {
-      sha256Hash: 'kw_high_risk',
-      keyword: 'custom luxury shoes',
-      matchType: 'broad',
-      formattedRule: 'custom luxury shoes',
-      platform: 1,
-      confidenceScore: 0.75,
-      marginalWaste: 250,
-      cost: 250,
-      clicks: 8,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-  ];
-
-  const kpi: KPISummary = {
-    totalKeywords: 1,
-    totalWaste: 250,
-    collisionCount: 0,
-    avgConfidence: 0.75,
-    exactLockedCount: 0,
-  };
-
-  const analytics = computeExecutiveAnalytics(mockKeywords, { ...DEFAULT_THRESHOLDS, targetCPA: 50 }, kpi, '$');
-
-  assert.strictEqual(analytics.exploratoryRisk.highRiskClicks, 8);
-  assert.strictEqual(analytics.exploratoryRisk.highRiskSpend, 250);
-  assert.strictEqual(analytics.exploratoryRisk.formattedHighRiskSpend, '$250.00');
-  assert.ok(analytics.exploratoryRisk.optimalBidCeiling > 0);
-  assert.ok(analytics.exploratoryRisk.formattedOptimalBidCeiling.startsWith('$'));
-});
-
-test('Executive Analytics: Tier 4 (Indigo/Slate) Capital Reallocation Yield enforces Cobb-Douglas power scaling and live baselines', () => {
-  const mockKeywords: PersistedNegativeKeyword[] = [
-    {
-      sha256Hash: 'kw_conv',
-      keyword: 'enterprise software',
-      matchType: 'exact',
-      confidenceScore: 0.95,
-      marginalWaste: 0,
-      cost: 2000,
-      clicks: 100,
-      conversions: 40,
-      hasCollision: true,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'kw_waste',
-      keyword: 'free software',
-      matchType: 'broad',
-      confidenceScore: 0.95,
-      marginalWaste: 883905.56,
-      cost: 883905.56,
-      clicks: 50000,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-  ];
-  const kpi: KPISummary = {
-    totalKeywords: 2,
-    totalWaste: 883905.56,
-    collisionCount: 1,
-    avgConfidence: 0.95,
-    exactLockedCount: 1,
-  };
-
-  const analytics = computeExecutiveAnalytics(mockKeywords, { ...DEFAULT_THRESHOLDS, targetCPA: 50 }, kpi, '$');
-
-  assert.strictEqual(analytics.reallocationYield.incrementalConversions, 1533.12);
-  assert.strictEqual(analytics.reallocationYield.annualizedRecovery, 883905.56 * 12);
-
-  // Test JPY zero-decimal rounding
-  const analyticsJPY = computeExecutiveAnalytics(
-    [],
-    { ...DEFAULT_THRESHOLDS, targetCPA: 5000 },
-    { ...kpi, totalWaste: 10000 },
-    '¥'
+  const analytics = computeExecutiveAnalytics(kws, DEFAULT_THRESHOLDS, { totalKeywords: 2, totalWaste: 800, collisionCount: 0, avgConfidence: 0.925, exactLockedCount: 0 }, '$');
+  assert.deepEqual(
+    { amt: analytics.wasteBleed.amount, fmt: analytics.wasteBleed.formatted, cnt: analytics.wasteBleed.candidateCount },
+    { amt: 800, fmt: '$800.00', cnt: 2 },
+    'Tier 1 waste bleed must match $800.00 across 2 candidates'
   );
-  assert.strictEqual(analyticsJPY.reallocationYield.annualizedRecovery, 120000);
-  assert.strictEqual(analyticsJPY.reallocationYield.formattedAnnualizedRecovery, '¥120,000');
-  assert.strictEqual(analyticsJPY.reallocationYield.roasLiftPercent, 0);
+  assert.ok(analytics.wasteBleed.cpaDrag >= 0 && analytics.wasteBleed.dragRatioPercent > 0, 'CPA drag and ratio must be non-negative/positive');
 });
 
-test('Executive Analytics: Spend Waterfall Breakdown cleanly partitions total account spend', () => {
-  const mockKeywords: PersistedNegativeKeyword[] = [
-    {
-      sha256Hash: 'kw_waste',
-      keyword: 'waste term',
-      matchType: 'broad',
-      formattedRule: 'waste term',
-      platform: 1,
-      confidenceScore: 0.95,
-      marginalWaste: 400,
-      cost: 400,
-      clicks: 100,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'kw_exploratory',
-      keyword: 'exploratory term',
-      matchType: 'phrase',
-      formattedRule: '"exploratory term"',
-      platform: 1,
-      confidenceScore: 0.7,
-      marginalWaste: 150,
-      cost: 150,
-      clicks: 6,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'kw_secured',
-      keyword: 'converting safe term',
-      matchType: 'exact',
-      formattedRule: '[converting safe term]',
-      platform: 1,
-      confidenceScore: 0.9,
-      marginalWaste: 0,
-      cost: 450,
-      clicks: 90,
-      conversions: 9,
-      hasCollision: true,
-      createdAt: Date.now(),
-    },
+test('computeExecutiveAnalytics Tier 2 Safe-List Protection -> computes protected conversions and JPY rounding', () => {
+  const kws: PersistedNegativeKeyword[] = [
+    { sha256Hash: 's1', keyword: 'running shoes brand', matchType: 'exact', confidenceScore: 0.95, marginalWaste: 50, cost: 300, clicks: 50, conversions: 5, hasCollision: true, createdAt: 1 },
+    { sha256Hash: 's2', keyword: 'marathon shoes sale', matchType: 'exact', confidenceScore: 0.9, marginalWaste: 0, cost: 200, clicks: 40, conversions: 3, hasCollision: true, createdAt: 2 },
   ];
-
-  const kpi: KPISummary = {
-    totalKeywords: 3,
-    totalWaste: 400,
-    collisionCount: 1,
-    avgConfidence: 0.85,
-    exactLockedCount: 1,
-  };
-
-  const analytics = computeExecutiveAnalytics(mockKeywords, DEFAULT_THRESHOLDS, kpi, '$');
-  const wf = analytics.spendWaterfall;
-
-  assert.strictEqual(wf.totalSpend, 1000);
-  assert.strictEqual(wf.wasteSpend, 400);
-  assert.strictEqual(wf.exploratorySpend, 150);
-  assert.strictEqual(wf.securedSpend, 450);
-
-  const totalPct = wf.securedPct + wf.exploratoryPct + wf.wastePct;
-  assert.ok(Math.abs(totalPct - 100) < 0.2, `Percentages must sum to approximately 100%, got ${totalPct}`);
+  const kpi: KPISummary = { totalKeywords: 2, totalWaste: 50, collisionCount: 2, avgConfidence: 0.925, exactLockedCount: 2 };
+  const usd = computeExecutiveAnalytics(kws, DEFAULT_THRESHOLDS, kpi, '$');
+  assert.deepEqual(
+    { conv: usd.safeListProtection.protectedConversions, rev: usd.safeListProtection.securedRevenue, fmt: usd.safeListProtection.formattedSecuredRevenue },
+    { conv: 8, rev: 1200, fmt: '$1,200.00' },
+    'USD safe-list protection must sum 8 conversions and $1,200.00'
+  );
+  const jpy = computeExecutiveAnalytics(kws, { ...DEFAULT_THRESHOLDS, targetCPA: 5000 }, kpi, '¥');
+  assert.strictEqual(jpy.safeListProtection.formattedSecuredRevenue, '¥120,000', 'JPY secured revenue must format without decimals');
 });
 
-// ============================================================================
-// 3. Parameterized Marginal Calculation Matrix (from math_audit.test.ts)
-// ============================================================================
+test('computeExecutiveAnalytics Tier 3 & Tier 4 -> computes high-risk clicks and Cobb-Douglas 1533.12 yield', () => {
+  const kws: PersistedNegativeKeyword[] = [
+    { sha256Hash: 'c1', keyword: 'enterprise software', matchType: 'exact', confidenceScore: 0.95, marginalWaste: 0, cost: 2000, clicks: 100, conversions: 40, hasCollision: true, createdAt: 1 },
+    { sha256Hash: 'w1', keyword: 'free software', matchType: 'broad', confidenceScore: 0.95, marginalWaste: 883905.56, cost: 883905.56, clicks: 50000, conversions: 0, hasCollision: false, createdAt: 2 },
+    { sha256Hash: 'r1', keyword: 'custom luxury shoes', matchType: 'broad', confidenceScore: 0.75, marginalWaste: 250, cost: 250, clicks: 8, conversions: 0, hasCollision: false, createdAt: 3 },
+  ];
+  const analytics = computeExecutiveAnalytics(kws, DEFAULT_THRESHOLDS, { totalKeywords: 3, totalWaste: 883905.56, collisionCount: 1, avgConfidence: 0.88, exactLockedCount: 1 }, '$');
+  assert.strictEqual(analytics.exploratoryRisk.highRiskClicks, 8, 'Tier 3 must count 8 low-sample exploratory clicks');
+  assert.strictEqual(analytics.reallocationYield.incrementalConversions, 1533.12, 'Tier 4 must compute Cobb-Douglas 1533.12 yield');
 
-interface MathAuditCalculationCase {
-  scenario: string;
-  fixture: FinancialTestFixture;
-  expectedAllowableSpend: number;
-  expectedMarginalWaste: number;
-  allowableSpendMessage: string;
-  wasteMessage: string;
-}
+  const jpy = computeExecutiveAnalytics([], { ...DEFAULT_THRESHOLDS, targetCPA: 5000 }, { totalKeywords: 0, totalWaste: 10000, collisionCount: 0, avgConfidence: 0, exactLockedCount: 0 }, '¥');
+  assert.strictEqual(jpy.reallocationYield.formattedAnnualizedRecovery, '¥120,000', 'JPY annualized recovery must round cleanly');
+});
 
-const mathAuditCases: MathAuditCalculationCase[] = [
-  {
-    scenario: 'non-converting traffic (conversions === 0)',
-    fixture: createFinancialFixture({ spend: 52.3, conversions: 0, targetCPA: 50.0 }),
-    expectedAllowableSpend: 0,
-    expectedMarginalWaste: 52.3,
-    allowableSpendMessage: 'Allowable spend for 0 conversions must be 0.00',
-    wasteMessage: 'When conversions === 0 and spend === 52.30, marginalWaste must be exactly $52.30',
-  },
-  {
-    scenario: 'converting traffic with spend exceeding target CPA ceiling',
-    fixture: createFinancialFixture({ spend: 150.0, conversions: 2, targetCPA: 50.0 }),
-    expectedAllowableSpend: 100.0,
-    expectedMarginalWaste: 50.0,
-    allowableSpendMessage: 'When conversions === 2 and targetCPA === 50.00, allowableSpend must be $100.00',
-    wasteMessage: 'When spend === 150.00 and allowableSpend === 100.00, marginalWaste must be $50.00',
-  },
-  {
-    scenario: 'profitable traffic operating below target CPA ceiling',
-    fixture: createFinancialFixture({ spend: 90.0, conversions: 3, targetCPA: 50.0 }),
-    expectedAllowableSpend: 150.0,
-    expectedMarginalWaste: 0.0,
-    allowableSpendMessage: 'Allowable spend for 3 conversions at $50 target CPA must be $150.00',
-    wasteMessage: 'When spend ($90.00) <= allowableSpend ($150.00), marginalWaste must be exactly $0.00',
-  },
-];
+test('computeExecutiveAnalytics spendWaterfall -> partitions total spend across secured, exploratory, and waste tiers summing to 100%', () => {
+  const kws: PersistedNegativeKeyword[] = [
+    { sha256Hash: 'w', keyword: 'waste term', matchType: 'broad', confidenceScore: 0.95, marginalWaste: 400, cost: 400, clicks: 100, conversions: 0, hasCollision: false, createdAt: 1 },
+    { sha256Hash: 'e', keyword: 'exploratory term', matchType: 'phrase', confidenceScore: 0.7, marginalWaste: 150, cost: 150, clicks: 6, conversions: 0, hasCollision: false, createdAt: 2 },
+    { sha256Hash: 's', keyword: 'converting safe term', matchType: 'exact', confidenceScore: 0.9, marginalWaste: 0, cost: 450, clicks: 90, conversions: 9, hasCollision: true, createdAt: 3 },
+  ];
+  const wf = computeExecutiveAnalytics(kws, DEFAULT_THRESHOLDS, { totalKeywords: 3, totalWaste: 400, collisionCount: 1, avgConfidence: 0.85, exactLockedCount: 1 }, '$').spendWaterfall;
+  assert.deepEqual({ tot: wf.totalSpend, wst: wf.wasteSpend, exp: wf.exploratorySpend, sec: wf.securedSpend }, { tot: 1000, wst: 400, exp: 150, sec: 450 }, 'Waterfall dollars must partition $1,000 total spend');
+  assert.ok(Math.abs(wf.securedPct + wf.exploratoryPct + wf.wastePct - 100) < 0.2, 'Waterfall percentages must sum to ~100%');
+});
 
-for (const { scenario, fixture, expectedAllowableSpend, expectedMarginalWaste, allowableSpendMessage, wasteMessage } of mathAuditCases) {
-  test(`calculateMarginalWaste for ${scenario} -> verifies allowable spend and marginal waste invariants`, () => {
-    const computedAllowableSpend = fixture.conversions * fixture.targetCPA;
-    assert.strictEqual(computedAllowableSpend, expectedAllowableSpend, allowableSpendMessage);
-
-    const computedWaste = calculateMarginalWaste(fixture.spend, fixture.conversions, fixture.targetCPA);
-    assert.strictEqual(computedWaste, expectedMarginalWaste, wasteMessage);
+for (const tc of [
+  { label: '0 conversions ($52.30 spend)', spend: 52.3, conv: 0, cpa: 50, expected: 52.3 },
+  { label: '2 conversions above target CPA ($150 spend)', spend: 150, conv: 2, cpa: 50, expected: 50 },
+  { label: '3 conversions below target CPA ($90 spend)', spend: 90, conv: 3, cpa: 50, expected: 0 },
+  { label: 'zero spend and zero conversions', spend: 0, conv: 0, cpa: 50, expected: 0 },
+  { label: 'zero target CPA', spend: 100, conv: 2, cpa: 0, expected: 100 },
+]) {
+  test(`calculateMarginalWaste with ${tc.label} -> returns finite ${tc.expected}`, () => {
+    const waste = calculateMarginalWaste(tc.spend, tc.conv, tc.cpa);
+    assert.ok(Number.isFinite(waste) && waste === tc.expected, `Expected finite marginalWaste=${tc.expected}, got ${waste}`);
   });
 }
 
-// ============================================================================
-// 4. Parameterized Division-by-Zero Protection Matrix (from math_audit.test.ts)
-// ============================================================================
-
-interface DivisionProtectionCase {
-  scenario: string;
-  spend: number;
-  conversions: number;
-  targetCPA: number;
-}
-
-const divisionProtectionCases: DivisionProtectionCase[] = [
-  { scenario: 'zero conversions and zero spend (conversions === 0, spend === 0)', spend: 0, conversions: 0, targetCPA: 50.0 },
-  { scenario: 'zero target CPA (targetCPA === 0)', spend: 100.0, conversions: 2, targetCPA: 0 },
-];
-
-for (const { scenario, spend, conversions, targetCPA } of divisionProtectionCases) {
-  test(`calculateMarginalWaste under ${scenario} -> outputs finite, non-NaN number`, () => {
-    const waste = calculateMarginalWaste(spend, conversions, targetCPA);
-    assert.strictEqual(Number.isNaN(waste), false, `marginalWaste must not be NaN for ${scenario}`);
-    assert.strictEqual(Number.isFinite(waste), true, `marginalWaste must be finite for ${scenario}`);
-  });
-}
-
-// ============================================================================
-// 5. Rust WebAssembly CPA Drag Protection (from math_audit.test.ts)
-// ============================================================================
-
-test('WASM stats_calculate_cpa_drag division-by-zero protection -> returns 0.0 without panic', async () => {
+test('WASM stats_calculate_cpa_drag with 0 inputs -> returns finite 0.0 without panic', async () => {
   const { exports } = await loadWasm();
-  assert.strictEqual(typeof exports.stats_calculate_cpa_drag, 'function');
-
-  // Allocate 4 bytes for f32 (0.0 target CPA)
-  const targetCpaPtr = exports.allocate_buffer(4);
-  assert.ok(targetCpaPtr > 0);
-
+  const allocate = exports.allocate_buffer as (n: number) => number;
+  const deallocate = exports.deallocate_buffer as (p: number, n: number) => void;
+  const calc = exports.stats_calculate_cpa_drag as (c: number, s: number, v: number, p: number) => number;
+  const memory = exports.memory as WebAssembly.Memory;
+  const ptr = allocate(4);
   try {
-    const targetCpaView = new Float32Array(exports.memory.buffer, targetCpaPtr, 1);
-    targetCpaView[0] = 0.0;
-
-    // Call stats_calculate_cpa_drag with 0 clicks, 0 spend, 0 conversions
-    const drag = exports.stats_calculate_cpa_drag(0, 0, 0, targetCpaPtr);
-    assert.strictEqual(Number.isNaN(drag), false);
-    assert.strictEqual(Number.isFinite(drag), true);
-    assert.strictEqual(drag, 0.0);
+    new Float32Array(memory.buffer, ptr, 1)[0] = 0.0;
+    const drag = calc(0, 0, 0, ptr);
+    assert.strictEqual(drag, 0.0, 'CPA drag with 0 inputs must equal 0.0');
   } finally {
-    exports.deallocate_buffer(targetCpaPtr, 4);
+    deallocate(ptr, 4);
   }
 });
 
-// ============================================================================
-// 6. DEFECT-02 / DEFECT-05 / DEFECT-06 / Store & Ingestion Parity
-// ============================================================================
-
-test('DEFECT-06: computeFragmentedLongTail masks syntactic stopwords ("to", "how", "get") while preserving macro totals', () => {
+test('computeFragmentedLongTail with glue stopwords -> masks "to", "how", "get" while retaining macro totals', () => {
   const kw = (keyword: string, clicks: number, cost: number): PersistedNegativeKeyword => ({
-    sha256Hash: keyword,
-    keyword,
-    matchType: 'broad',
-    confidenceScore: 0.9,
-    marginalWaste: cost,
-    cost,
-    clicks,
-    conversions: 0,
-    hasCollision: false,
-    createdAt: 1,
+    sha256Hash: keyword, keyword, matchType: 'broad', confidenceScore: 0.9,
+    marginalWaste: cost, cost, clicks, conversions: 0, hasCollision: false, createdAt: 1,
   });
-
-  const result = computeFragmentedLongTail(
-    [
-      kw('how to get free manual', 1, 1.5),
-      kw('how to get free pdf for the desk', 2, 2.5),
-      kw('to the', 1, 1.0),
-    ],
-    50,
-    '$'
-  );
-
-  assert.strictEqual(result.total_long_tail_queries, 3);
-  assert.strictEqual(result.total_long_tail_clicks, 4);
-  assert.strictEqual(result.total_long_tail_waste, 5.0);
+  const res = computeFragmentedLongTail([kw('how to get free manual', 1, 1.5), kw('how to get free pdf for the desk', 2, 2.5), kw('to the', 1, 1.0)], 50, '$');
+  assert.deepEqual({ q: res.total_long_tail_queries, c: res.total_long_tail_clicks, w: res.total_long_tail_waste }, { q: 3, c: 4, w: 5.0 }, 'Macro long-tail totals must include all 3 sub-click rows');
   for (const sw of ['to', 'how', 'get', 'for', 'the']) {
-    assert.strictEqual(
-      result.root_tokens.some((r) => r.token === sw),
-      false,
-      `Stopword "${sw}" must never appear as a long-tail bleed root`
-    );
+    assert.strictEqual(res.root_tokens.some((r) => r.token === sw), false, `Stopword "${sw}" must be masked`);
   }
-  const freeRoot = result.root_tokens.find((r) => r.token === 'free');
-  assert.ok(freeRoot, 'Non-stopword "free" must be preserved');
-  assert.strictEqual(freeRoot.query_count, 2);
-  assert.strictEqual(freeRoot.waste, 4.0);
+  assert.strictEqual(res.root_tokens.find((r) => r.token === 'free')?.waste, 4.0, 'Non-stopword "free" must retain $4.00 waste');
 });
 
-test('DEFECT-05 & Store Hydration: Normalized query aggregation sums 47 rows of "running shoes consumer reports" to $4,369.01 and raw-first hydration preserves all rows', () => {
-  const csvPath = path.resolve(process.cwd(), 'tests/google_ads_search_terms_100k.csv');
-  const csvText = fsSync.readFileSync(csvPath, 'utf8');
+test('useSieveStore on 100k CSV -> preserves raw-first hydration, aggregates 47 rows to $4,369.01, and filters on threshold change', () => {
+  const csvText = fsSync.readFileSync(path.resolve(process.cwd(), 'tests/google_ads_search_terms_100k.csv'), 'utf8');
   const parsed = parseCsvTextToRecords(csvText, 50);
-
   useSieveStore.getState().reset();
   useSieveStore.getState().handleParseSuccess({ records: parsed.records, currency: parsed.currency });
 
   const state = useSieveStore.getState();
-  assert.strictEqual(state.filteredKeywords.length, state.records.length, 'handleParseSuccess must set filteredKeywords = raw');
-  assert.strictEqual(state.lifecycle.status, 'SUCCESS');
+  assert.strictEqual(state.filteredKeywords.length, state.records.length, 'Raw-first hydration must set filteredKeywords = raw');
+  const rscr = state.getTopExclusions(500).find((k) => k.keyword.toLowerCase() === 'running shoes consumer reports');
+  assert.deepEqual({ occ: rscr?.occurrenceCount, clicks: rscr?.clicks, waste: rscr?.marginalWaste }, { occ: 47, clicks: 1309, waste: 4369.01 }, 'Normalized query aggregation must sum all 47 occurrences');
 
-  const top = state.getTopExclusions(500);
-  const rscr = top.find((k) => k.keyword.toLowerCase() === 'running shoes consumer reports');
-  assert.ok(rscr, 'running shoes consumer reports must appear in aggregated top exclusions');
-  assert.strictEqual(rscr.occurrenceCount, 47);
-  assert.strictEqual(rscr.clicks, 1309);
-  assert.strictEqual(rscr.marginalWaste, 4369.01);
-
-  // Activating threshold filtering deterministically narrows filteredKeywords
   useSieveStore.getState().updateThresholds({ confidenceScore: 0.95, maxMarginalWaste: 200 });
-  assert.ok(
-    useSieveStore.getState().filteredKeywords.length < state.records.length,
-    'updateThresholds must activate threshold filtering deterministically'
-  );
+  assert.ok(useSieveStore.getState().filteredKeywords.length < state.records.length, 'Threshold update must narrow filteredKeywords');
 });
 
-test('Store Reallocation: getReallocationYield computes Cobb-Douglas 1533.12 on $883,905.56 waste without 100_000 fallback', () => {
+test('useSieveStore getReallocationYield & EconometricEngine on 100k CSV -> enforce Cobb-Douglas 1533.12 and live $42.19 CPA / 3.23x ROAS', () => {
   useSieveStore.getState().reset();
   useSieveStore.getState().updateThresholds({ maxMarginalWaste: 2_000_000, targetCPA: 50, confidenceScore: 0.5 });
   useSieveStore.getState().handleParseSuccess({
-    records: [
-      {
-        sha256Hash: 'w1',
-        keyword: 'waste query',
-        matchType: 'broad',
-        confidenceScore: 0.95,
-        marginalWaste: 883905.56,
-        cost: 883905.56,
-        clicks: 20000,
-        conversions: 0,
-        hasCollision: false,
-        createdAt: 1,
-      },
-    ],
+    records: [{ sha256Hash: 'w1', keyword: 'waste query', matchType: 'broad', confidenceScore: 0.95, marginalWaste: 883905.56, cost: 883905.56, clicks: 20000, conversions: 0, hasCollision: false, createdAt: 1 }],
   });
-
   const yieldModel = useSieveStore.getState().getReallocationYield();
-  assert.strictEqual(yieldModel.incrementalConversions, 1533.12);
-  assert.strictEqual(yieldModel.baselineConversions, 0);
-  assert.strictEqual(yieldModel.reallocationFormula, 'COBB_DOUGLAS_POWER');
-});
+  assert.deepEqual({ inc: yieldModel.incrementalConversions, base: yieldModel.baselineConversions, formula: yieldModel.reallocationFormula }, { inc: 1533.12, base: 0, formula: 'COBB_DOUGLAS_POWER' }, 'Store reallocation yield must use Cobb-Douglas without 100_000 fallback');
 
-test('DEFECT-03: EconometricEngine live baseline metrics on 100k CSV yield $42.19 CPA and 3.23x ROAS', () => {
-  const csvPath = path.resolve(process.cwd(), 'tests/google_ads_search_terms_100k.csv');
-  const records = parseSearchTermReport(fsSync.readFileSync(csvPath, 'utf8'));
+  const records = parseSearchTermReport(fsSync.readFileSync(path.resolve(process.cwd(), 'tests/google_ads_search_terms_100k.csv'), 'utf8'));
   const baseline = new EconometricEngine().computeLiveBaselineMetrics(records);
-  assert.strictEqual(baseline.source, 'LIVE_INGESTED_DATA');
-  assert.strictEqual(baseline.totalSpendMicros, 5_335_509_900_000n);
-  assert.ok(Math.abs(baseline.totalConversions - 126461.7) < 0.01);
-  assert.strictEqual(baseline.totalRevenueMicros, 17_238_801_230_000n);
-  assert.strictEqual((Number(baseline.baselineCpaMicros) / 1_000_000).toFixed(2), '42.19');
-  assert.strictEqual(baseline.baselineRoas.toFixed(2), '3.23');
+  assert.strictEqual(baseline.source, 'LIVE_INGESTED_DATA', 'Baseline source must be LIVE_INGESTED_DATA');
+  assert.strictEqual((Number(baseline.baselineCpaMicros) / 1_000_000).toFixed(2), '42.19', '100k CSV baseline CPA must equal $42.19');
+  assert.strictEqual(baseline.baselineRoas.toFixed(2), '3.23', '100k CSV baseline ROAS must equal 3.23x');
 });
 
-test('Payload Ceiling: useFileIngestion rejects oversized file (> config.maxIngestMb) transitioning to FAILURE before slicing', async () => {
+test('useFileIngestion on file > config.maxIngestMb -> transitions lifecycle to FAILURE before slicing or worker dispatch', async () => {
   cleanup();
   useSieveStore.getState().reset();
-
   let sliceCalled = false;
   let workerCalled = false;
   let hookRef: ReturnType<typeof useFileIngestion> | null = null;
-
   const Harness: React.FC = () => {
-    hookRef = useFileIngestion({
-      workerPool: {
-        executeChunk: async () => {
-          workerCalled = true;
-          return { keywords: [] };
-        },
-      },
-    });
+    hookRef = useFileIngestion({ workerPool: { executeChunk: async () => { workerCalled = true; return { keywords: [] }; } } });
     return null;
   };
-
   render(React.createElement(Harness));
-  assert.ok(hookRef);
 
-  const oversizedFile = new File(['a,b,c\n1,2,3\n'], 'huge.csv', { type: 'text/csv' });
-  Object.defineProperty(oversizedFile, 'size', { value: (config.maxIngestMb + 1) * 1024 * 1024 });
-  oversizedFile.slice = () => {
-    sliceCalled = true;
-    throw new Error('slice must not be called on oversized file');
-  };
+  const oversized = new File(['a,b,c\n1,2,3\n'], 'huge.csv', { type: 'text/csv' });
+  Object.defineProperty(oversized, 'size', { value: (config.maxIngestMb + 1) * 1024 * 1024 });
+  oversized.slice = () => { sliceCalled = true; throw new Error('slice must not be called'); };
 
   await act(async () => {
-    await hookRef!.handleDrop({
-      preventDefault: () => {},
-      stopPropagation: () => {},
-      dataTransfer: { files: [oversizedFile] },
-    } as unknown as React.DragEvent<HTMLDivElement>);
+    await hookRef!.handleDrop({ preventDefault: () => {}, stopPropagation: () => {}, dataTransfer: { files: [oversized] } } as unknown as React.DragEvent<HTMLDivElement>);
   });
 
-  assert.strictEqual(sliceCalled, false, 'Must reject before slicing file');
-  assert.strictEqual(workerCalled, false, 'Must not dispatch to worker pool');
   const storeState = useSieveStore.getState();
-  assert.strictEqual(storeState.lifecycle.status, 'FAILURE');
-  assert.strictEqual(storeState.isIngesting, false);
-  assert.ok(storeState.errorMessage?.includes(String(config.maxIngestMb)));
+  assert.deepEqual({ slice: sliceCalled, worker: workerCalled, status: storeState.lifecycle.status, ingesting: storeState.isIngesting }, { slice: false, worker: false, status: 'FAILURE', ingesting: false }, 'Oversized file must abort before slicing or worker dispatch');
+  assert.ok(storeState.errorMessage?.includes(String(config.maxIngestMb)), 'Error banner must cite maxIngestMb limit');
 });

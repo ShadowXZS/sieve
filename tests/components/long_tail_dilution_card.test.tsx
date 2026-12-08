@@ -1,33 +1,16 @@
 /**
  * Long-Tail & Match Dilution UI Component Test Suite
- *
- * Verifies:
- * 1. LongTailDilutionProbe:
- *    - Renders balanced 2-column layout slot structure (grid-cols-1 md:grid-cols-2).
- *    - Displays Fragmented Long-Tail slot with query counts, collective waste, and root token pills.
- *    - Displays Match-Type Dilution slot with dilution index badge, budget lost, and CPC inflation.
- * 2. AnalyticalDrawer:
- *    - Renders as an accessible slide-over dialog (role="dialog", aria-modal="true").
- *    - Allows switching between 'Fragmented Long-Tail' and 'Match Dilution Index' tabs.
- *    - Displays detailed diagnostic table with root tokens, clicks, waste, and action buttons.
- *    - Displays detailed dilution table with exact CPC, broad CPC, inflation, and budget lost.
- *    - Keyboard accessibility: Escape key closes drawer.
- * 3. Analytical Cards:
- *    - LongTailBleedCard and DilutionAuditCard render metrics and tabular figures without layout shifts.
  */
-
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { render, cleanup, act, fireEvent } from '@testing-library/react';
-
 import { AnalyticalDrawer } from '../../src/components/dashboard/AnalyticalDrawer.tsx';
 import { LongTailBleedCard } from '../../src/components/analytics/LongTailBleedCard.tsx';
 import { DilutionAuditCard } from '../../src/components/analytics/DilutionAuditCard.tsx';
 import { useSieveStore } from '../../src/state/useSieveStore.ts';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
 
-// Mock Viewport for Happy-DOM
 if (typeof window !== 'undefined') {
   Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 600 });
   Object.defineProperty(HTMLElement.prototype, 'offsetWidth', { configurable: true, value: 1000 });
@@ -35,265 +18,78 @@ if (typeof window !== 'undefined') {
   Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, value: 1000 });
 }
 
-test('LongTailBleedCard & DilutionAuditCard: Renders balanced 2-column layout with diagnostic metrics', () => {
-  cleanup();
-  useSieveStore.getState().reset();
+function makeKw(overrides: Partial<PersistedNegativeKeyword>): PersistedNegativeKeyword {
+  return {
+    sha256Hash: `id_${Math.random().toString(36).slice(2, 8)}`,
+    keyword: 'sample', matchType: 'broad', formattedRule: 'sample', platform: 1,
+    confidenceScore: 0.9, cost: 20, marginalWaste: 20, clicks: 1, conversions: 0,
+    hasCollision: false, createdAt: Date.now(), ...overrides,
+  };
+}
 
-  const mockKeywords: PersistedNegativeKeyword[] = [
-    {
-      sha256Hash: 'lt_1',
-      keyword: 'free download manual pdf',
-      matchType: 'broad',
-      formattedRule: 'free download manual pdf',
-      platform: 1,
-      confidenceScore: 0.9,
-      marginalWaste: 15.0,
-      cost: 15.0,
-      clicks: 1,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'lt_2',
-      keyword: 'free user guide setup',
-      matchType: 'broad',
-      formattedRule: 'free user guide setup',
-      platform: 1,
-      confidenceScore: 0.9,
-      marginalWaste: 25.0,
-      cost: 25.0,
-      clicks: 2,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'dil_exact',
-      keyword: 'trail running shoes',
-      matchType: 'exact',
-      formattedRule: '[trail running shoes]',
-      platform: 1,
-      confidenceScore: 0.95,
-      cost: 50.0,
-      clicks: 50,
-      conversions: 5,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'dil_broad',
-      keyword: 'trail running shoes',
-      matchType: 'broad',
-      formattedRule: 'trail running shoes',
-      platform: 1,
-      confidenceScore: 0.85,
-      cost: 160.0,
-      clicks: 80,
-      conversions: 2,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-  ];
+for (const tc of [
+  {
+    label: 'trail running shoes dilution ($80 lost)',
+    keywords: [
+      makeKw({ sha256Hash: 'lt_1', keyword: 'free download manual pdf', cost: 15, marginalWaste: 15, clicks: 1 }),
+      makeKw({ sha256Hash: 'lt_2', keyword: 'free user guide setup', cost: 25, marginalWaste: 25, clicks: 2 }),
+      makeKw({ sha256Hash: 'dil_exact', keyword: 'trail running shoes', matchType: 'exact', formattedRule: '[trail running shoes]', cost: 50, clicks: 50, conversions: 5 }),
+      makeKw({ sha256Hash: 'dil_broad', keyword: 'trail running shoes', matchType: 'broad', cost: 160, clicks: 80, conversions: 2 }),
+    ],
+    expectedLost: '$80.00',
+  },
+  {
+    label: 'cloud hosting dilution ($60 lost)',
+    keywords: [
+      makeKw({ sha256Hash: 'f1', keyword: 'free trial software', cost: 15, marginalWaste: 15, clicks: 1 }),
+      makeKw({ sha256Hash: 'f2', keyword: 'free sample download', cost: 25, marginalWaste: 25, clicks: 2 }),
+      makeKw({ sha256Hash: 'ex1', keyword: 'cloud hosting', matchType: 'exact', formattedRule: '[cloud hosting]', cost: 40, clicks: 40, conversions: 4 }),
+      makeKw({ sha256Hash: 'br1', keyword: 'cloud hosting', matchType: 'broad', cost: 120, clicks: 60, conversions: 1 }),
+    ],
+    expectedLost: '$60.00',
+  },
+]) {
+  test(`LongTailBleedCard & DilutionAuditCard with ${tc.label} -> compute $40.00 long-tail waste and ${tc.expectedLost} dilution loss`, () => {
+    cleanup();
+    useSieveStore.getState().reset();
+    act(() => { useSieveStore.getState().setKeywords(tc.keywords); });
 
-  act(() => {
-    useSieveStore.getState().setKeywords(mockKeywords);
+    const { container } = render(
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <LongTailBleedCard />
+        <DilutionAuditCard />
+      </div>
+    );
+
+    const ltCard = container.querySelector('[data-testid="long-tail-bleed-card"]');
+    assert.ok(ltCard?.textContent?.includes('$40.00') && ltCard?.textContent?.includes('free'), 'LongTailBleedCard must show $40.00 waste and root "free"');
+    const dilCard = container.querySelector('[data-testid="dilution-audit-card"]');
+    assert.ok(dilCard?.textContent?.includes(tc.expectedLost), `DilutionAuditCard must show ${tc.expectedLost} lost budget`);
+    assert.ok(container.querySelector('[data-testid="dilution-pct-badge"]'), 'Dilution percentage badge must render');
   });
+}
 
-  const { container } = render(
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-      <LongTailBleedCard />
-      <DilutionAuditCard />
-    </div>
-  );
-
-  const ltCard = container.querySelector('[data-testid="long-tail-bleed-card"]');
-  assert.ok(ltCard, 'LongTailBleedCard must be rendered');
-  assert.ok(ltCard.textContent?.includes('$40.00'), 'Must display collective waste of $40.00');
-  assert.ok(ltCard.textContent?.includes('free'), 'Must display root token "free"');
-
-  const dilCard = container.querySelector('[data-testid="dilution-audit-card"]');
-  assert.ok(dilCard, 'DilutionAuditCard must be rendered');
-  assert.ok(dilCard.textContent?.includes('$80.00'), 'Must display budget lost of $80.00');
-  assert.ok(container.querySelector('[data-testid="dilution-pct-badge"]'), 'Dilution badge must be present');
-});
-
-test('AnalyticalDrawer: Opens, switches tabs, filters data, and closes via Escape key', () => {
+test('AnalyticalDrawer tab switching and Escape shortcut -> displays long-tail & dilution breakdowns and closes on Escape', () => {
   cleanup();
   useSieveStore.getState().reset();
-
-  const mockKeywords: PersistedNegativeKeyword[] = [
-    {
-      sha256Hash: 'kw1',
-      keyword: 'free download guide',
-      matchType: 'broad',
-      formattedRule: 'free download guide',
-      platform: 1,
-      confidenceScore: 0.9,
-      marginalWaste: 12.0,
-      cost: 12.0,
-      clicks: 1,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'kw2',
-      keyword: 'free camera manual',
-      matchType: 'broad',
-      formattedRule: 'free camera manual',
-      platform: 1,
-      confidenceScore: 0.9,
-      marginalWaste: 18.0,
-      cost: 18.0,
-      clicks: 1,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'kw_ex',
-      keyword: 'hiking backpack',
-      matchType: 'exact',
-      formattedRule: '[hiking backpack]',
-      platform: 1,
-      confidenceScore: 0.95,
-      cost: 40.0,
-      clicks: 40,
-      conversions: 4,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'kw_br',
-      keyword: 'hiking backpack',
-      matchType: 'broad',
-      formattedRule: 'hiking backpack',
-      platform: 1,
-      confidenceScore: 0.85,
-      cost: 120.0,
-      clicks: 60,
-      conversions: 1,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-  ];
-
   act(() => {
-    useSieveStore.getState().setKeywords(mockKeywords);
+    useSieveStore.getState().setKeywords([
+      makeKw({ sha256Hash: 'kw1', keyword: 'free download guide', cost: 12, marginalWaste: 12, clicks: 1 }),
+      makeKw({ sha256Hash: 'kw2', keyword: 'free camera manual', cost: 18, marginalWaste: 18, clicks: 1 }),
+      makeKw({ sha256Hash: 'kw_ex', keyword: 'hiking backpack', matchType: 'exact', formattedRule: '[hiking backpack]', cost: 40, clicks: 40, conversions: 4 }),
+      makeKw({ sha256Hash: 'kw_br', keyword: 'hiking backpack', matchType: 'broad', cost: 120, clicks: 60, conversions: 1 }),
+    ]);
     useSieveStore.getState().setAnalyticalDrawerOpen(true, 'long-tail');
   });
 
   const { container } = render(<AnalyticalDrawer />);
+  const drawer = container.querySelector('[data-testid="analytical-drawer"]')!;
+  assert.ok(drawer.getAttribute('role') === 'dialog' && drawer.getAttribute('aria-modal') === 'true', 'Drawer must mount accessible dialog');
+  assert.ok(container.textContent?.includes('free') && container.textContent?.includes('$30.00'), 'Long-tail tab must show "free" root and $30.00 waste');
 
-  // 1. Drawer is visible
-  const drawer = container.querySelector('[data-testid="analytical-drawer"]');
-  assert.ok(drawer, 'Analytical drawer must be open');
-  assert.strictEqual(drawer.getAttribute('role'), 'dialog');
-  assert.strictEqual(drawer.getAttribute('aria-modal'), 'true');
+  act(() => { fireEvent.click(container.querySelector('[data-testid="drawer-tab-dilution"]')!); });
+  assert.ok(container.textContent?.includes('hiking backpack') && container.textContent?.includes('$60.00'), 'Dilution tab must display hijacked query and $60.00 loss');
 
-  // 2. Fragmented Long-Tail tab content
-  assert.ok(container.textContent?.includes('free'), "Must display shared root token 'free'");
-  assert.ok(container.textContent?.includes('$30.00'), 'Must display $30.00 total waste for root');
-
-  // 3. Switch to Match Dilution tab
-  const dilutionTabBtn = container.querySelector('[data-testid="drawer-tab-dilution"]');
-  assert.ok(dilutionTabBtn, 'Dilution tab button must be present');
-
-  act(() => {
-    fireEvent.click(dilutionTabBtn);
-  });
-
-  assert.ok(container.textContent?.includes('hiking backpack'), "Must display hijacked search 'hiking backpack'");
-  // Budget lost = (120/60 - 40/40) * 60 = (2.00 - 1.00) * 60 = $60.00
-  assert.ok(container.textContent?.includes('$60.00'), 'Must display $60.00 budget lost');
-
-  // 4. Close via Escape key
-  act(() => {
-    fireEvent.keyDown(window, { key: 'Escape' });
-  });
-
-  assert.strictEqual(
-    useSieveStore.getState().isAnalyticalDrawerOpen,
-    false,
-    'Drawer must close on Escape key press'
-  );
-});
-
-test('Analytical Cards: LongTailBleedCard and DilutionAuditCard mount with metrics', () => {
-  cleanup();
-  useSieveStore.getState().reset();
-
-  const keywords: PersistedNegativeKeyword[] = [
-    {
-      sha256Hash: 'f1',
-      keyword: 'free trial software',
-      matchType: 'broad',
-      formattedRule: 'free trial software',
-      platform: 1,
-      confidenceScore: 0.9,
-      cost: 15.0,
-      marginalWaste: 15.0,
-      clicks: 1,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'f2',
-      keyword: 'free sample download',
-      matchType: 'broad',
-      formattedRule: 'free sample download',
-      platform: 1,
-      confidenceScore: 0.9,
-      cost: 25.0,
-      marginalWaste: 25.0,
-      clicks: 2,
-      conversions: 0,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'ex1',
-      keyword: 'cloud hosting',
-      matchType: 'exact',
-      formattedRule: '[cloud hosting]',
-      platform: 1,
-      confidenceScore: 0.95,
-      cost: 40.0,
-      clicks: 40,
-      conversions: 4,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-    {
-      sha256Hash: 'br1',
-      keyword: 'cloud hosting',
-      matchType: 'broad',
-      formattedRule: 'cloud hosting',
-      platform: 1,
-      confidenceScore: 0.85,
-      cost: 120.0,
-      clicks: 60,
-      conversions: 1,
-      hasCollision: false,
-      createdAt: Date.now(),
-    },
-  ];
-
-  act(() => {
-    useSieveStore.getState().setKeywords(keywords);
-  });
-
-  const { container: ltContainer } = render(<LongTailBleedCard />);
-  const ltCard = ltContainer.querySelector('[data-testid="long-tail-bleed-card"]');
-  assert.ok(ltCard, 'LongTailBleedCard must render with data-testid="long-tail-bleed-card"');
-  assert.ok(ltCard.textContent?.includes('$40.00'), 'Must render $40.00 collective waste');
-  assert.ok(ltCard.textContent?.includes('free'), 'Must display root token "free"');
-
-  const { container: dilContainer } = render(<DilutionAuditCard />);
-  const dilCard = dilContainer.querySelector('[data-testid="dilution-audit-card"]');
-  assert.ok(dilCard, 'DilutionAuditCard must render with data-testid="dilution-audit-card"');
-  // Excess cost = (120/60 - 40/40) * 60 = (2.00 - 1.00) * 60 = $60.00
-  assert.ok(dilCard.textContent?.includes('$60.00'), 'Must render $60.00 excess budget lost');
+  act(() => { fireEvent.keyDown(window, { key: 'Escape' }); });
+  assert.strictEqual(useSieveStore.getState().isAnalyticalDrawerOpen, false, 'Escape key must close AnalyticalDrawer');
 });

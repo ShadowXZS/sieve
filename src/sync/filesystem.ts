@@ -7,12 +7,12 @@
  * Physical line ceiling: <= 250 lines.
  */
 
-export interface MockWritableStream {
+interface MockWritableStream {
   write(chunk: Uint8Array | ArrayBuffer | Blob | string): Promise<void>;
   close(): Promise<void>;
 }
 
-export interface MockFileHandle {
+interface MockFileHandle {
   createWritable(): Promise<MockWritableStream>;
 }
 
@@ -30,7 +30,7 @@ export interface FileSyncResult {
 /**
  * Normalizes vault filename ensuring a safe basename with .sievevault extension.
  */
-export function normalizeVaultFilename(filename: string): string {
+function normalizeVaultFilename(filename: string): string {
   const baseName = filename.trim().replace(/^.*[\\/]/, '');
   const cleanName = baseName.length > 0 ? baseName : 'sieve_backup';
   if (cleanName.toLowerCase().endsWith('.sievevault')) {

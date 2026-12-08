@@ -53,7 +53,7 @@ export const BrandHeader: React.FC<BrandHeaderProps> = ({
           <span className="font-black tracking-wider text-zinc-100 text-2xl leading-none block">
             SIEVE
           </span>
-          <p className="hidden xs:block text-[11px] text-zinc-400 font-mono tracking-tight mt-0.5">
+          <p className="hidden xs:block text-xs text-zinc-400 font-mono tracking-tight mt-0.5">
             Negative Exclusion Engine
           </p>
         </div>
@@ -84,7 +84,7 @@ export const BrandHeader: React.FC<BrandHeaderProps> = ({
         >
           <Terminal className="w-3.5 h-3.5 text-emerald-400" />
           <span className="hidden sm:inline">Power Query</span>
-          <span className="px-1 py-0.2 rounded text-[10px] font-mono bg-zinc-800 text-emerald-400 border border-zinc-700">SQL</span>
+          <span className="px-1 py-0.2 rounded text-xs font-mono bg-zinc-800 text-emerald-400 border border-zinc-700">SQL</span>
         </button>
 
         {onOpenPrivacyModal && (
@@ -97,7 +97,7 @@ export const BrandHeader: React.FC<BrandHeaderProps> = ({
           >
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
             <span className="hidden sm:inline">Zero-Leak Attestation</span>
-            <span className="px-1 py-0.2 rounded text-[10px] font-mono bg-emerald-900/60 text-emerald-300 border border-emerald-700/60">0 B</span>
+            <span className="px-1 py-0.2 rounded text-xs font-mono bg-emerald-900/60 text-emerald-300 border border-emerald-700/60">0 B</span>
           </button>
         )}
 

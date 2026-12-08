@@ -8,8 +8,8 @@
 import * as arrow from 'apache-arrow';
 import type { SearchTermRecord, AggregatedTokenMetric } from '../domain/types/index.ts';
 
-export const COLUMNAR_MAGIC = 0x53494556;
-export const COLUMNAR_HEADER_BYTES = 80;
+const COLUMNAR_MAGIC = 0x53494556;
+const COLUMNAR_HEADER_BYTES = 80;
 
 export interface SieveColumnarHeader {
   magic: number;
@@ -40,7 +40,7 @@ function assertRange(pos: number, len: number, available: number, label: string)
   }
 }
 
-export function parseColumnarHeader(buffer: ArrayBuffer, offset: number = 0): SieveColumnarHeader {
+function parseColumnarHeader(buffer: ArrayBuffer, offset: number = 0): SieveColumnarHeader {
   if (!(buffer instanceof ArrayBuffer) || offset < 0 || !Number.isInteger(offset)) {
     throw new Error('Invalid 0x53494556 columnar buffer or offset');
   }
@@ -198,7 +198,7 @@ export function recordsToArrowIpc(records: readonly SearchTermRecord[]): Uint8Ar
   return serializeToArrowIPC(recordsToArrowTable(records));
 }
 
-export function tokensToArrowTable(tokens: readonly AggregatedTokenMetric[]): arrow.Table {
+function tokensToArrowTable(tokens: readonly AggregatedTokenMetric[]): arrow.Table {
   const n = tokens.length;
   const tokenTexts = new Array<string>(n);
   const occurrences = new Uint32Array(n), totalClicks = new Uint32Array(n);
@@ -229,6 +229,3 @@ export function tokensToArrowTable(tokens: readonly AggregatedTokenMetric[]): ar
 export function tokensToArrowIpc(tokens: readonly AggregatedTokenMetric[]): Uint8Array {
   return serializeToArrowIPC(tokensToArrowTable(tokens));
 }
-
-export const tokenMatrixToArrowTable = tokensToArrowTable;
-export const tokenMatrixToArrowIpc = tokensToArrowIpc;

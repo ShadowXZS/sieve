@@ -196,7 +196,7 @@ export function dropRelationIfExists(conn: DuckDBConnection, tableName: string):
   conn.query(isView ? `DROP VIEW IF EXISTS ${safeName};` : `DROP TABLE IF EXISTS ${safeName};`);
 }
 
-export function bindSearchTermsColumns(conn: DuckDBConnection): void {
+function bindSearchTermsColumns(conn: DuckDBConnection): void {
   const cols = new Set(conn.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'search_terms';").toArray().map((r) => String(r.column_name)));
   const required: ReadonlyArray<[string, string]> = [
     ['match_type', "ALTER TABLE search_terms ADD COLUMN match_type VARCHAR DEFAULT 'BROAD';"],

@@ -54,7 +54,7 @@ export function detectDelimiter(text: string): ',' | '\t' {
 /**
  * Determines whether an array of cell values represents a valid table header row.
  */
-export function isHeaderRowCandidate(cells: readonly string[]): boolean {
+function isHeaderRowCandidate(cells: readonly string[]): boolean {
   const normalized = cells.map((c) => c.trim().toLowerCase().replace(/^["']|["']$/g, ''));
   const hasQuery = normalized.some(
     (h) => h === 'search term' || h === 'customer search term' || h === 'query' || h === 'search query'

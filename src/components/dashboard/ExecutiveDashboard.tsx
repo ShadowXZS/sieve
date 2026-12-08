@@ -58,7 +58,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({ classNam
             <div className="flex items-center gap-1.5">
               <span
                 data-testid="waste-percentage-badge"
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums font-semibold bg-rose-500/10 text-rose-400 border border-rose-500/20"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-mono tabular-nums font-semibold bg-rose-500/10 text-rose-400 border border-rose-500/20"
                 title="Identified Waste as percentage of total spend"
               >
                 <Percent className="w-2.5 h-2.5" />
@@ -77,7 +77,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({ classNam
             <span>CPA Drag: +{analytics.wasteBleed.formattedCpaDrag}</span>
           </div>
         </div>
-        <div className="text-[11px] text-zinc-500 mt-2">
+        <div className="text-xs text-zinc-500 mt-2">
           Marginal CPA drag across non-converting tokens
         </div>
       </div>
@@ -105,7 +105,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({ classNam
             <span className="text-zinc-400">{analytics.safeListProtection.exactLockedCount} locked</span>
           </div>
         </div>
-        <div className="text-[11px] text-zinc-500 mt-2">
+        <div className="text-xs text-zinc-500 mt-2">
           Inverted safe-list overrides protecting conversions
         </div>
       </div>
@@ -133,7 +133,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({ classNam
             <span className="text-zinc-400">&Delta;: {analytics.exploratoryRisk.formattedBoundaryDelta}</span>
           </div>
         </div>
-        <div className="text-[11px] text-zinc-500 mt-2">
+        <div className="text-xs text-zinc-500 mt-2">
           High CPC & low sample size above bid ceiling
         </div>
       </div>
@@ -161,7 +161,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({ classNam
             <span className="text-emerald-400">+{analytics.reallocationYield.roasLiftPercent}% ROAS</span>
           </div>
         </div>
-        <div className="text-[11px] text-zinc-500 mt-2">
+        <div className="text-xs text-zinc-500 mt-2">
           Capital recovery reinvested at target CPA
         </div>
       </div>

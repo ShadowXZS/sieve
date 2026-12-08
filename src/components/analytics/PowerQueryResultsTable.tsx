@@ -11,7 +11,7 @@ export interface PowerQueryResultsTableProps {
 
 export const PowerQueryResultsTable: React.FC<PowerQueryResultsTableProps> = ({ columns, rows }) => {
   return (
-    <div className="overflow-x-auto max-h-[420px] divide-y divide-zinc-800/80">
+    <div className="overflow-x-auto max-h-96 divide-y divide-zinc-800/80">
       <table className="w-full text-left text-xs font-mono border-collapse" data-testid="power-query-table">
         <thead className="bg-zinc-900/90 text-zinc-400 sticky top-0 z-10 border-b border-zinc-800">
           <tr>

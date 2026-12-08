@@ -11,6 +11,3 @@ export function formatConversionCount(val: number): string {
   if (val == null || !Number.isFinite(val)) return '0';
   return Math.round(val).toLocaleString('en-US');
 }
-
-export const formatPdfConversions = formatConversionCount;
-export const formatConversions = formatConversionCount;

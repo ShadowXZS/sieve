@@ -113,27 +113,18 @@ export default tseslint.config(
       ],
     },
   },
-  // Legacy debt baseline: Existing monolithic files prior to auditor guardrail adoption
-  // Strictly frozen; no new files may be added to this allowlist
+  // UI Component Complexity Budget: Maximum 150 non-blank, non-comment LOC
   {
-    files: [
-      'src/sieve.ts',
-      'src/workers/pool.ts',
-      'src/workers/protocol.ts',
-      'src/workers/sieve.worker.ts',
-      'src/utils/csvParser.ts',
-      'src/utils/executiveAnalytics.ts',
-      'src/state/useSieveStore.ts',
-      'src/crypto/pii_scrubber.ts',
-      'src/crypto/privacy_monitor.ts',
-      'src/components/reports/ReportConfigModal.tsx',
-      'src/components/privacy/PrivacyBadgeModal.tsx',
-      'src/components/export/ExportDefModal.tsx',
-      'src/components/dashboard/AnalyticalDrawer.tsx',
-      'src/components/analytics/PowerQueryDrawer.tsx',
-    ],
+    files: ['src/components/**/*.tsx', 'src/App.tsx'],
     rules: {
-      'max-lines': 'off',
+      'max-lines': [
+        'error',
+        {
+          max: 150,
+          skipBlankLines: true,
+          skipComments: true,
+        },
+      ],
     },
   },
   // Boundary Rule 1: Domain types & ports cannot import UI frameworks, state/I/O drivers, workers, analytics, or components

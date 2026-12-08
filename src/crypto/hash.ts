@@ -8,7 +8,7 @@
 /**
  * Recursively sorts keys of an object to ensure deterministic canonical JSON serialization.
  */
-export function sortKeysRecursively<T>(obj: T): T {
+function sortKeysRecursively<T>(obj: T): T {
   if (obj === null || typeof obj !== 'object') {
     return obj;
   }
@@ -27,7 +27,7 @@ export function sortKeysRecursively<T>(obj: T): T {
 /**
  * Computes a deterministic SHA-256 hex digest of a string or byte array using Web Crypto API.
  */
-export async function computeSha256(data: string | Uint8Array): Promise<string> {
+async function computeSha256(data: string | Uint8Array): Promise<string> {
   const enc = typeof data === 'string' ? new TextEncoder().encode(data) : data;
   const digestBuffer = await crypto.subtle.digest('SHA-256', enc as unknown as BufferSource);
   const hashArray = Array.from(new Uint8Array(digestBuffer));

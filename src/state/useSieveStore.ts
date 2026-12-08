@@ -60,7 +60,6 @@ export interface SieveState {
 }
 
 export const toMicros = toCurrencyMicros;
-export function fromMicros(micros: CurrencyMicros): number { return Number(micros) / 1_000_000; }
 
 export function formatCurrencyMicros(micros: CurrencyMicros, currency: SupportedCurrency = '$', compact: boolean = false): string {
   const isNeg = micros < 0n; const abs = isNeg ? -micros : micros; const whole = abs / 1_000_000n; const frac = abs % 1_000_000n;
