@@ -14,7 +14,7 @@ import { computeExecutiveAnalytics, type ExecutiveAnalytics } from '../../utils/
 import { registerPdfFonts } from './fonts/index.ts';
 import { executivePdfStyles as styles, EXECUTIVE_COLOR_TOKENS } from './styles.ts';
 import { scrubKeywordList, scrubPiiText } from '../../crypto/pii_scrubber.ts';
-import { MetricCardsGrid } from './components/MetricCardsGrid.tsx';
+import { renderMetricCardsWithUniqueLabel } from './components/Chapter1Summary.tsx';
 import { FormulaCallout } from './components/FormulaCallout.tsx';
 import { TopExclusionsTable } from './components/TableComponents.tsx';
 import { PdfFooter } from './components/PdfFooter.tsx';
@@ -83,7 +83,7 @@ export const AuditOnePager: React.FC<AuditOnePagerProps> = ({
           </View>
         </View>
 
-        <MetricCardsGrid analytics={reconciled.analytics} reallocation={reconciled.reallocation} wastePercentage={reconciled.wastePct} />
+        {renderMetricCardsWithUniqueLabel(reconciled.analytics, reconciled.reallocation, reconciled.wastePct, effectiveKpi)}
 
         <FormulaCallout reallocation={reconciled.reallocation} analytics={reconciled.analytics} currency={activeCurrency} />
 

@@ -47,7 +47,7 @@ export const FormulaCallout: React.FC<FormulaCalloutProps> = ({
       </Text>
 
       <Text style={[styles.formulaOutcome, { fontFamily: CERTIFIED_PDF_FONT }]}>
-        = +{incrementalConversions} incremental acquisitions ({analytics.reallocationYield.formattedAnnualizedRecovery} annualized) with zero net budget expansion
+        +{incrementalConversions} incremental acquisitions ({analytics.reallocationYield.formattedAnnualizedRecovery} annualized) with zero net budget expansion
       </Text>
     </View>
   );

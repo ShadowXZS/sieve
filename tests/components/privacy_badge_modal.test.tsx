@@ -8,8 +8,12 @@ import { render, screen, cleanup, fireEvent, act } from '@testing-library/react'
 import { BrandHeader } from '../../src/components/brand/BrandHeader.tsx';
 import { ExportDefModal } from '../../src/components/export/ExportDefModal.tsx';
 import { ReportConfigModal } from '../../src/components/reports/ReportConfigModal.tsx';
+import { ReportSettingsForm } from '../../src/components/reports/ReportSettingsForm.tsx';
+import { LongTailTabContent } from '../../src/components/dashboard/drawer/LongTailTabContent.tsx';
 import { PrivacyBadgeModal } from '../../src/components/privacy/PrivacyBadgeModal.tsx';
 import { AuditOnePager } from '../../src/reports/pdf/AuditOnePager.tsx';
+import { calculateReallocationModel } from '../../src/reports/reallocation.ts';
+import { useSieveStore } from '../../src/state/useSieveStore.ts';
 import { generateZeroLeakAttestation } from '../../src/crypto/privacy_monitor.ts';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
 
@@ -85,5 +89,140 @@ describe('Privacy Attestation & Release Hardening UI', () => {
     const jsonTree = JSON.stringify(doc);
     assert.ok(jsonTree.includes('[REDACTED_EMAIL]') && jsonTree.includes('[REDACTED_PHONE]'), 'PDF tree must contain redacted PII placeholders');
     assert.strictEqual(jsonTree.includes('john.smith@company.com'), false, 'PDF tree must never leak raw email');
+  });
+
+  test('Polish Item 1: ReportSettingsForm & ReportConfigModal -> render live +0.9% lift, 1.19x multiplier, and +0.0% / 1.00x zero-conversion fallbacks', () => {
+    cleanup();
+    const liveRealloc = {
+      ...calculateReallocationModel({
+        recoveredWaste: 797439.07,
+        marginalCPA: 50,
+        baselineSpend: 5335509.90,
+        baselineConversions: 126461.70,
+        baselineRevenue: 17238801.23,
+      }),
+      incrementalConversions: 1138.1553,
+      projectedConversions: 127599.8553,
+      conversionLiftPercent: (1138.1553 / 126461.70) * 100,
+    };
+    const liveKpi = {
+      totalWaste: 797439.07,
+      totalKeywords: 92942,
+      collisionCount: 6,
+      avgConfidence: 0.94,
+      exactLockedCount: 6,
+      reallocationYieldConvs: 1138.1553,
+      accountBaseline: { totalSpend: 5335509.90, totalConversions: 126461.70, totalConvValue: 17238801.23 },
+    };
+
+    render(
+      <ReportSettingsForm
+        reportType="one_pager"
+        setReportType={() => {}}
+        organizationTitle="Audit Org"
+        setOrganizationTitle={() => {}}
+        accentColor="#10b981"
+        setAccentColor={() => {}}
+        marginalCPA={50}
+        setMarginalCPA={() => {}}
+        notes=""
+        setNotes={() => {}}
+        redactPii={true}
+        setRedactPii={() => {}}
+        reallocation={liveRealloc}
+        kpi={liveKpi}
+        currency="$"
+        errorMessage={null}
+      />
+    );
+    assert.ok(screen.getByText('+0.9%'), 'ReportSettingsForm must render live +0.9% conversion lift');
+    assert.ok(screen.getByText('1.19x'), 'ReportSettingsForm must render live 1.19x efficiency multiplier');
+
+    cleanup();
+    const zeroRealloc = calculateReallocationModel({ recoveredWaste: 1000, marginalCPA: 50, baselineSpend: 5000, baselineConversions: 0, baselineRevenue: 0 });
+    render(
+      <ReportSettingsForm
+        reportType="one_pager"
+        setReportType={() => {}}
+        organizationTitle="Zero Conv Org"
+        setOrganizationTitle={() => {}}
+        accentColor="#10b981"
+        setAccentColor={() => {}}
+        marginalCPA={50}
+        setMarginalCPA={() => {}}
+        notes=""
+        setNotes={() => {}}
+        redactPii={true}
+        setRedactPii={() => {}}
+        reallocation={zeroRealloc}
+        kpi={{ totalWaste: 1000, totalKeywords: 10, collisionCount: 0, avgConfidence: 0.9, exactLockedCount: 0 }}
+        currency="$"
+        errorMessage={null}
+      />
+    );
+    assert.ok(screen.getByText('+0.0%'), 'Zero-conversion fallback must render +0.0% instead of +0%');
+    assert.ok(screen.getByText('1.00x'), 'Zero-conversion fallback must render 1.00x instead of 1x');
+    assert.strictEqual(document.body.textContent?.includes('NaN'), false, 'Preview must never display NaN');
+    assert.strictEqual(document.body.textContent?.includes('Infinity'), false, 'Preview must never display Infinity');
+
+    cleanup();
+    useSieveStore.getState().reset();
+    useSieveStore.getState().handleParseSuccess({
+      records: [
+        { id: 'r1', sha256Hash: 'r1', keyword: 'free software download', matchType: 'broad', clicks: 200, cost: 797439.07, conversions: 0, marginalWaste: 797439.07, confidenceScore: 0.96, hasCollision: false, createdAt: 1 },
+      ],
+      summary: {
+        totalWaste: 797439.07,
+        totalKeywords: 92942,
+        reallocationYieldConvs: 1138.1553,
+        accountBaseline: { totalSpend: 5335509.90, totalConversions: 126461.70, totalConvValue: 17238801.23 },
+      },
+      currency: '$',
+    });
+    render(<ReportConfigModal isOpen={true} onClose={() => {}} />);
+    assert.ok(screen.getByText('1.19x'), 'ReportConfigModal must hydrate live 1.19x efficiency multiplier from store baseline');
+    assert.strictEqual(screen.queryByText('+0%'), null, 'ReportConfigModal must not display static +0%');
+    assert.strictEqual(screen.queryByText('1x'), null, 'ReportConfigModal must not display static 1x');
+    useSieveStore.getState().reset();
+  });
+
+  test('Polish Item 4b: LongTailTabContent -> applies pr-4 right padding to WASTE header and cells', () => {
+    cleanup();
+    render(
+      <LongTailTabContent
+        longTail={{
+          total_long_tail_queries: 1200,
+          total_long_tail_cost: 125432.89,
+          total_long_tail_waste: 125432.89,
+          total_long_tail_clicks: 1850,
+          identified_root_tokens_count: 1,
+          root_tokens: [{ token: 'free', query_count: 420, total_clicks: 650, total_cost: 125432.89, total_conversions: 0, waste: 125432.89 }],
+          stopwords_excluded: true,
+          max_sub_click_threshold: 2,
+        }}
+        filteredRootTokens={[{ token: 'free', query_count: 420, total_clicks: 650, total_cost: 125432.89, total_conversions: 0, waste: 125432.89 }]}
+        currency="$"
+        copiedToken={null}
+        onCopy={() => {}}
+      />
+    );
+    const wasteHeader = screen.getByText('Waste');
+    const wasteCell = screen.getAllByText('$125,432.89').find((el) => el.className.includes('col-span-2'));
+    assert.ok(wasteHeader.className.includes('pr-4'), 'WASTE column header must include pr-4 padding');
+    assert.ok(wasteCell?.className.includes('pr-4'), 'WASTE column data cell must include pr-4 padding');
+  });
+
+  test('Polish Item 3: ExportDefModal -> uniformly wraps EXACT rules including trailing-digit terms in [brackets] in 4-column TSV', () => {
+    cleanup();
+    const edgeKeywords: PersistedNegativeKeyword[] = [
+      { id: 'ex-1', sha256Hash: 'ex-1', keyword: 'wireless mechanical keyboard assembly instructions', matchType: 'exact', clicks: 20, cost: 80, conversions: 0, marginalWaste: 80, confidenceScore: 0.96, hasCollision: false, createdAt: 1, firstSeenCampaign: 'Camp_Keyboards', scope: { campaign: 'Camp_Keyboards', adGroup: 'Exact_Group' } },
+      { id: 'ex-2', sha256Hash: 'ex-2', keyword: 'adjustable dumbbells series 80', matchType: 'EXACT' as unknown as 'exact', clicks: 15, cost: 65, conversions: 0, marginalWaste: 65, confidenceScore: 0.95, hasCollision: false, createdAt: 2, firstSeenCampaign: 'Camp_Fitness', scope: { campaign: 'Camp_Fitness', adGroup: 'Exact_Group' } },
+    ];
+    render(<ExportDefModal isOpen={true} onClose={() => {}} keywords={edgeKeywords} />);
+    const txt = document.body.textContent ?? '';
+    assert.ok(txt.includes('Campaign\tAd Group\tKeyword Text\tCriterion Type'), 'Primary preview must use 4-column Google Ads Editor TSV header');
+    assert.ok(txt.includes('[wireless mechanical keyboard assembly instructions]\tExact'), 'Long EXACT rule must be wrapped in [brackets]');
+    assert.ok(txt.includes('[adjustable dumbbells series 80]\tExact'), 'Trailing-digit EXACT rule must be wrapped in [brackets]');
+    assert.ok(screen.getByText(/sieve-google-ads-editor\.tsv/i), 'Primary download must be sieve-google-ads-editor.tsv');
   });
 });

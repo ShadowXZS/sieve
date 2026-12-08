@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { AuditOnePager } from '../../src/reports/pdf/AuditOnePager.tsx';
 import { ForensicDeck } from '../../src/reports/pdf/ForensicDeck.tsx';
+import { Chapter1Summary } from '../../src/reports/pdf/components/Chapter1Summary.tsx';
+import { Chapter2Reallocation } from '../../src/reports/pdf/components/Chapter2Reallocation.tsx';
 import { FormulaCallout } from '../../src/reports/pdf/components/FormulaCallout.tsx';
 import { Chapter3SearchTerms } from '../../src/reports/pdf/components/Chapter3SearchTerms.tsx';
 import { TopExclusionsTable, truncateRuleSafely } from '../../src/reports/pdf/components/TableComponents.tsx';
@@ -267,5 +269,43 @@ describe('PDF Typography & Responsive Container Layout Specification', () => {
     const ch3Text = flattenTree(ch3Tree).map(getNodeText).join(' ');
     assert.ok(ch3Text.includes('Boundary Spread Delta (Δ):'), 'Chapter 3 must render clean Boundary Spread Delta (Δ)');
     assert.ok(!ch3Text.includes('$['), 'Chapter 3 must contain zero $[ artifacts');
+  });
+
+  test('Polish Items 2 & 4a -> PDFs emit clean Unicode glyphs without raw LaTeX delimiters and show unique search terms evaluated', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const kpi: KPISummary & { totalUniqueQueries?: number } = {
+      ...BASE_MOCK_KPI,
+      totalKeywords: 92942,
+      totalUniqueQueries: 92942,
+      totalWaste: 797439.07,
+      accountBaseline: { totalSpendMicros: 5_335_509_900_000n, totalConvValueMicros: 17_238_801_230_000n, totalConversionsMicros: 126_461_700_000n },
+    };
+    const realloc = calculateReallocationModel({ recoveredWaste: 797439.07, marginalCPA: 50, baselineSpend: 5335509.90, baselineConversions: 126461.70, baselineRevenue: 17238801.23 });
+    const rawAnalytics = computeExecutiveAnalytics(BASE_MOCK_KEYWORDS, { ...BASE_MOCK_THRESHOLDS, targetCPA: 50 }, kpi, '$');
+    const analytics = { ...rawAnalytics, exploratoryRisk: { ...rawAnalytics.exploratoryRisk, boundaryDelta: 0.19, formattedBoundaryDelta: '$0.19' } };
+
+    const onePagerText = flattenTree(AuditOnePager({ kpi, reallocation: realloc, topKeywords: BASE_MOCK_KEYWORDS, analytics })).map(getNodeText).join(' ');
+    const ch1Text = flattenTree(Chapter1Summary({ organizationTitle: 'Audit', accentColor: '#10b981', kpi, reallocation: realloc, analytics, wastePercentage: 14.9 })).map(getNodeText).join(' ');
+    const ch2Text = flattenTree(Chapter2Reallocation({ kpi, reallocation: realloc, analytics, currency: '$' })).map(getNodeText).join(' ');
+    const ch3Text = flattenTree(Chapter3SearchTerms({ keywords: BASE_MOCK_KEYWORDS, analytics, currency: '$' })).map(getNodeText).join(' ');
+    const formulaText = flattenTree(FormulaCallout({ reallocation: realloc, analytics, currency: '$' })).map(getNodeText).join(' ');
+
+    assert.ok(formulaText.includes('[γ = 0.75 Cobb-Douglas Damping]'), 'FormulaCallout must render [γ = 0.75 Cobb-Douglas Damping]');
+    assert.ok(/\+[0-9,]+\.[0-9]{2} incremental acquisitions/.test(formulaText) && !formulaText.trim().startsWith('=') && !formulaText.includes('= +'), 'FormulaCallout outcome must render clean +X.XX incremental acquisitions without $= or = +');
+    for (const txt of [onePagerText, ch2Text, ch3Text, formulaText]) {
+      assert.ok(!txt.includes('$I_') && !txt.includes('$='), 'Vector PDF text must contain zero raw $I_Y or $= LaTeX delimiters');
+    }
+    assert.ok(ch3Text.includes('Boundary Spread Delta (\u0394): $0.19'), 'Chapter 3 must render Boundary Spread Delta (Δ): $0.19');
+
+    for (const cardText of [onePagerText, ch1Text]) {
+      assert.ok(cardText.includes('92,942 unique search terms evaluated'), `KPI card sub-label must read "92,942 unique search terms evaluated", got: ${cardText}`);
+      assert.ok(!cardText.includes('non-converting tokens'), 'KPI card sub-label must not say "non-converting tokens"');
+    }
+
+    const blob = await generatePdfBlob(React.createElement(AuditOnePager, { kpi, reallocation: realloc, topKeywords: BASE_MOCK_KEYWORDS, analytics }));
+    const extracted = execFileSync('pdftotext', ['-', '-'], { input: Buffer.from(await blob.arrayBuffer()), encoding: 'utf8' }).replace(/\s+/g, ' ');
+    assert.ok(extracted.includes('92,942 unique search terms evaluated'), `Compiled PDF must contain 92,942 unique search terms evaluated, got: ${extracted}`);
+    assert.ok(extracted.includes('γ = 0.75 Cobb-Douglas Damping'), 'Compiled PDF must contain γ = 0.75 Cobb-Douglas Damping');
+    assert.ok(!extracted.includes('$I_') && !extracted.includes('$='), 'Compiled PDF must contain zero raw $I_Y or $= LaTeX delimiters');
   });
 });

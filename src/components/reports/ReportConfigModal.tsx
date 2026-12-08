@@ -3,12 +3,14 @@
  * Provides executive styling controls and client-side vector PDF generation.
  * Line ceiling: <= 150 lines.
  */
-import React from 'react';
+import React, { useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Download, Loader2, CheckCircle2 } from 'lucide-react';
 import { SieveLogo } from '../brand/SieveLogo.tsx';
 import { ReportSettingsForm, type ReportType, ACCENT_PRESETS } from './ReportSettingsForm.tsx';
 import { useReportConfig } from './useReportConfig.ts';
+import { calculateReallocationModel, type AccountBaseline, type ReallocationModel } from '../../reports/reallocation.ts';
+import { useSieveStore, type KPISummary } from '../../state/useSieveStore.ts';
 
 export type { ReportType };
 export { ACCENT_PRESETS };
@@ -18,8 +20,32 @@ export interface ReportConfigModalProps {
   onClose: () => void;
 }
 
+function resolveBaselineField(base: AccountBaseline | undefined, microsKey: 'totalSpendMicros' | 'totalConversionsMicros' | 'totalConvValueMicros', numKey: 'totalSpend' | 'totalConversions' | 'totalConvValue'): number | undefined {
+  if (!base) return undefined;
+  const ext = base as AccountBaseline & { totalRevenueMicros?: bigint | number; total_conv_value_micros?: bigint | number };
+  const rawMicros = microsKey === 'totalConvValueMicros' ? (ext.totalConvValueMicros ?? ext.total_conv_value_micros ?? ext.totalRevenueMicros) : ext[microsKey];
+  if (rawMicros !== undefined) return Number(rawMicros) / 1_000_000;
+  const rawNum = ext[numKey];
+  return typeof rawNum === 'number' && Number.isFinite(rawNum) ? rawNum : undefined;
+}
+
+function hydrateModalReallocation(kpi: KPISummary, marginalCPA: number, targetCPA: number, fallback: ReallocationModel): ReallocationModel {
+  const base = (kpi.accountBaseline ?? kpi.baselineMetrics) as AccountBaseline | undefined;
+  const baselineConversions = resolveBaselineField(base, 'totalConversionsMicros', 'totalConversions') ?? 0;
+  if (baselineConversions <= 0) return fallback;
+  const baselineSpend = resolveBaselineField(base, 'totalSpendMicros', 'totalSpend') ?? (kpi.totalSpendMicros ? Number(kpi.totalSpendMicros) / 1e6 : fallback.recoveredWaste * 5);
+  const baselineRevenue = resolveBaselineField(base, 'totalConvValueMicros', 'totalConvValue') ?? 0;
+  const model = calculateReallocationModel({ recoveredWaste: kpi.totalWaste || 0, marginalCPA: marginalCPA > 0 ? marginalCPA : 50, baselineSpend, baselineConversions, baselineRevenue });
+  if (kpi.reallocationYieldConvs !== undefined && kpi.reallocationYieldConvs > 0 && marginalCPA === targetCPA) {
+    return { ...model, incrementalConversions: kpi.reallocationYieldConvs, conversionLiftPercent: (kpi.reallocationYieldConvs / baselineConversions) * 100 };
+  }
+  return model;
+}
+
 export const ReportConfigModal: React.FC<ReportConfigModalProps> = ({ isOpen, onClose }) => {
   const cfg = useReportConfig(isOpen, onClose);
+  const targetCPA = useSieveStore((s) => s.thresholds.targetCPA);
+  const liveReallocation = useMemo(() => hydrateModalReallocation(cfg.kpi, cfg.marginalCPA, targetCPA || 50, cfg.reallocation), [cfg.kpi, cfg.marginalCPA, targetCPA, cfg.reallocation]);
   if (!isOpen) return null;
 
   const modalContent = (
@@ -66,7 +92,7 @@ export const ReportConfigModal: React.FC<ReportConfigModalProps> = ({ isOpen, on
           marginalCPA={cfg.marginalCPA} setMarginalCPA={cfg.setMarginalCPA}
           notes={cfg.notes} setNotes={cfg.setNotes}
           redactPii={cfg.redactPii} setRedactPii={cfg.setRedactPii}
-          reallocation={cfg.reallocation} kpi={cfg.kpi} currency={cfg.currency} errorMessage={cfg.errorMessage}
+          reallocation={liveReallocation} kpi={cfg.kpi} currency={cfg.currency} errorMessage={cfg.errorMessage}
         />
 
         <div className="flex items-center justify-between px-6 py-4 border-t border-zinc-800 bg-zinc-950/60">

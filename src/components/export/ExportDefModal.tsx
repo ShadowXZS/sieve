@@ -10,7 +10,7 @@ import type { PersistedNegativeKeyword } from '../../workers/protocol.ts';
 import type { CurrencyMicros, QueryString, SafeListTerm } from '../../domain/types/index.ts';
 import { ConversionShieldEngine } from '../../domain/engines/shield_engine.ts';
 import {
-  generateAmazonBulkCsv, generatePlainTextRules, validatePlatformConstraints,
+  generateGoogleAdsEditorTsv, generateAmazonBulkCsv, generatePlainTextRules, validatePlatformConstraints,
   createGoogleAdsBlob, createAmazonBulkBlob, downloadPlatformExport,
 } from '../../formatters/platform_exporters.ts';
 import { copyToClipboard } from '../../formatters/clipboard.ts';
@@ -31,13 +31,8 @@ export interface ExportDefModalProps {
   children?: React.ReactNode;
 }
 
-const stripDelims = (s: string): string => s.replace(/^\[(.*)\]$/, '$1').replace(/^"(.*)"$/, '$1').trim();
-const cleanField = (v: string): string => v.replace(/[\r\n\t]+/g, ' ').trim();
-const formatGoogleEditorTsv = (list: PersistedNegativeKeyword[]): string =>
-  ['Campaign\tAd Group\tKeyword Text\tCriterion Type', ...list.map((kw) => {
-    const t = cleanField(stripDelims(kw.keyword)), isEx = kw.hasCollision || kw.matchType === 'exact', isPh = !isEx && kw.matchType === 'phrase';
-    return `${cleanField(kw.scope?.campaign || kw.firstSeenCampaign || '')}\t${cleanField(kw.scope?.adGroup || kw.adGroupId || '')}\t${isEx ? `[${t}]` : isPh ? `"${t}"` : t}\t${isEx ? 'Exact' : isPh ? 'Phrase' : 'Broad'}`;
-  })].join('\n');
+const stripDelims = (s: string): string => { const t = s.trim(); return ((t.startsWith('[') && t.endsWith(']')) || (t.startsWith('"') && t.endsWith('"'))) ? t.slice(1, -1).trim() : t; };
+const normalizeMatch = (m?: string): 'EXACT' | 'PHRASE' | 'BROAD' => { const u = String(m || '').trim().toUpperCase(); return u === 'EXACT' || u === 'NEGATIVE EXACT' ? 'EXACT' : u === 'PHRASE' || u === 'NEGATIVE PHRASE' ? 'PHRASE' : 'BROAD'; };
 
 export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose, keywords, safeListKeywords, children }) => {
   const storeKeywords = useSieveStore((s) => s.keywords);
@@ -65,13 +60,16 @@ export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose,
     const out: PersistedNegativeKeyword[] = [];
     for (const kw of eligibleKeywords) {
       if ((kw.conversions ?? 0) > 0) { suppressed++; continue; }
-      const clean = stripDelims(kw.keyword), proposed = kw.matchType === 'exact' ? 'EXACT' : kw.matchType === 'phrase' ? 'PHRASE' : 'BROAD';
+      const clean = stripDelims(kw.keyword), proposed = normalizeMatch(kw.matchType);
       const ev = engine.evaluateCollision(clean as QueryString, proposed);
       if (ev.verdict === 'SAFE_LIST_CONVERSION') { suppressed++; continue; }
       const isLocked = ev.verdict === 'EXACT_BRACKET_LOCK' || Boolean(kw.hasCollision);
       if (isLocked) locked++;
       const scope = kw.scope ?? { campaign: kw.firstSeenCampaign || '', adGroup: kw.adGroupId };
-      out.push(isLocked ? { ...kw, scope, matchType: 'exact', formattedRule: `[${clean}]`, hasCollision: true, collidingSafeTerms: ev.conflictingSafeTerms.length > 0 ? [...ev.conflictingSafeTerms] : kw.collidingSafeTerms } : { ...kw, scope });
+      const isExact = isLocked || proposed === 'EXACT';
+      out.push(isExact
+        ? { ...kw, scope, matchType: 'exact', formattedRule: `[${clean}]`, hasCollision: isLocked, collidingSafeTerms: isLocked && ev.conflictingSafeTerms.length > 0 ? [...ev.conflictingSafeTerms] : kw.collidingSafeTerms }
+        : { ...kw, scope, matchType: proposed === 'PHRASE' ? 'phrase' : 'broad' });
     }
     return { shieldedKeywords: out, exactLockedCount: locked, suppressedCount: suppressed };
   }, [eligibleKeywords, safeListKeywords, storeKeywords, keywords]);
@@ -84,7 +82,7 @@ export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose,
 
   const validation = useMemo(() => validatePlatformConstraints(scrubbedKeywords), [scrubbedKeywords]);
   const exportPayload = useMemo(() => {
-    if (selectedFormat === 'google_editor') return formatGoogleEditorTsv(scrubbedKeywords);
+    if (selectedFormat === 'google_editor') return generateGoogleAdsEditorTsv(scrubbedKeywords, { keywordHeader: 'Keyword Text' });
     if (selectedFormat === 'amazon_csv') return generateAmazonBulkCsv(scrubbedKeywords);
     if (selectedFormat === 'google_script') return generateGoogleAdsScript(scrubbedKeywords);
     return generatePlainTextRules(scrubbedKeywords);

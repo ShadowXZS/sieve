@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { formatGoogleAdsEditorTSV } from '../../src/formatters/clipboard.ts';
+import { generatePlainTextRules, generateGoogleAdsEditorTsv } from '../../src/formatters/platform_exporters.ts';
 import { normalizeAmazonKeyword } from '../../src/formatters/syntax.ts';
 import { generateGoogleAdsScript } from '../../src/formatters/scripts.ts';
 import { matchIntentPresets, filterKeywordsByPresets } from '../../src/presets/dictionaries.ts';
@@ -107,4 +108,30 @@ test('filterKeywordsByPresets -> isolates keywords matching selected B2B and ECO
   ];
   assert.strictEqual(filterKeywordsByPresets(keywords, ['B2B']).length, 1, 'B2B filter must match 1 career query');
   assert.strictEqual(filterKeywordsByPresets(keywords, ['B2B', 'ECOMMERCE']).length, 2, 'Combined filter must match 2 queries');
+});
+
+test('Polish Item 3: platform_exporters -> wraps 100% of EXACT rules in [brackets] with zero unbracketed tail exceptions', () => {
+  const exactEdgeCases = [
+    { keyword: 'wireless mechanical keyboard assembly instructions', matchType: 'exact' },
+    { keyword: 'adjustable dumbbells series 80', matchType: 'EXACT', recommendedMatchType: undefined },
+    { keyword: 'noise cancelling headphones driver', matchType: 'Negative Exact' },
+    { keyword: 'ergonomic office chair warranty', matchType: '', formattedRule: '[ergonomic office chair warranty]' },
+    { keyword: 'standing desk converter manual', matchType: 'broad', verdict: 'EXACT_BRACKET_LOCK' },
+    { keyword: ' [trimmed exact query series 80] ', matchType: 'exact' },
+  ];
+
+  const plainLines = generatePlainTextRules(exactEdgeCases).split('\n').filter(Boolean);
+  assert.strictEqual(plainLines.length, exactEdgeCases.length, 'All EXACT rules must emit lines');
+  for (const line of plainLines) {
+    assert.ok(line.startsWith('[') && line.endsWith(']'), `Plain text EXACT rule must be wrapped in [brackets], got: ${line}`);
+  }
+
+  const tsvLines = generateGoogleAdsEditorTsv(exactEdgeCases, { keywordHeader: 'Keyword Text' }).split('\n');
+  assert.strictEqual(tsvLines[0], 'Campaign\tAd Group\tKeyword Text\tCriterion Type', '4-column TSV header must support Keyword Text');
+  for (const row of tsvLines.slice(1)) {
+    const cols = row.split('\t');
+    assert.strictEqual(cols.length, 4, 'TSV row must have 4 tab-delimited columns');
+    assert.strictEqual(cols[3], 'Exact', `Criterion Type must be Exact, got: ${row}`);
+    assert.ok(cols[2].startsWith('[') && cols[2].endsWith(']'), `TSV Keyword Text for Exact rule must be wrapped in [brackets], got: ${cols[2]}`);
+  }
 });

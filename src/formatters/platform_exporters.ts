@@ -26,7 +26,7 @@ export interface CandidateKeywordLike {
 
 export type CandidateRuleInput = NegativeExclusionRule | CandidateKeywordLike;
 
-export interface GoogleAdsExportOptions { defaultCampaign?: string; defaultAdGroup?: string; }
+export interface GoogleAdsExportOptions { defaultCampaign?: string; defaultAdGroup?: string; keywordHeader?: 'Keyword' | 'Keyword Text'; }
 export interface AmazonBulkExportOptions {
   fallbackBroadMatchType?: AmazonFallbackMatch;
   defaultCampaignId?: string;
@@ -53,8 +53,14 @@ export interface PlatformValidationResult {
   hasCapacityExceeded: boolean;
 }
 
-const stripTerm = (t: string): string =>
-  t.replace(/^\[(.*)\]$/, '$1').replace(/^"(.*)"$/, '$1').replace(/[\r\n\t]+/g, ' ').trim();
+const isRedactedToken = (s: string): boolean => /^\[REDACTED_[A-Z_]+\]$/.test(s);
+const stripTerm = (t: string): string => {
+  let s = t.replace(/[\r\n\t]+/g, ' ').trim();
+  if (!isRedactedToken(s) && ((s.startsWith('[') && s.endsWith(']')) || (s.startsWith('"') && s.endsWith('"')))) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+};
 const sanitizeTsv = (v: string): string => v.replace(/[\r\n\t]+/g, ' ').trim();
 const escapeCsv = (v: string): string => {
   const s = v.replace(/[\r\n]+/g, ' ').trim();
@@ -65,15 +71,24 @@ function extractRuleDetails(rule: CandidateRuleInput) {
   const r = rule as Record<string, unknown>;
   const rawTerm = String(
     r.query ?? r.keyword ?? r.searchTerm ?? r.term ?? r.text ?? r.candidateTerm ?? ''
-  );
+  ).trim();
   const cleanTerm = stripTerm(rawTerm);
   const isExactLocked =
     ('verdict' in rule && rule.verdict === 'EXACT_BRACKET_LOCK') ||
     ('hasCollision' in rule && Boolean(rule.hasCollision));
-  const rawMatch = 'recommendedMatchType' in rule ? rule.recommendedMatchType : (rule as CandidateKeywordLike).matchType;
-  const matchUpper = String(rawMatch || 'BROAD').toUpperCase();
-  const isExact = isExactLocked || matchUpper === 'EXACT';
-  const isPhrase = !isExact && matchUpper === 'PHRASE';
+  const rawMatch = (rule as CandidateKeywordLike).recommendedMatchType ?? (rule as CandidateKeywordLike).matchType;
+  const matchUpper = String(rawMatch || '').trim().toUpperCase();
+  const formattedStr = String(r.formattedRule ?? '').trim();
+  const isExact =
+    isExactLocked ||
+    matchUpper === 'EXACT' ||
+    matchUpper === 'NEGATIVE EXACT' ||
+    (!matchUpper && ((rawTerm.startsWith('[') && rawTerm.endsWith(']') && !isRedactedToken(rawTerm)) || (formattedStr.startsWith('[') && formattedStr.endsWith(']'))));
+  const isPhrase =
+    !isExact &&
+    (matchUpper === 'PHRASE' ||
+      matchUpper === 'NEGATIVE PHRASE' ||
+      (!matchUpper && ((rawTerm.startsWith('"') && rawTerm.endsWith('"')) || (formattedStr.startsWith('"') && formattedStr.endsWith('"')))));
   const campaignId =
     ('campaignId' in rule && rule.campaignId) ||
     ('scope' in rule && rule.scope?.campaign) ||
@@ -97,31 +112,11 @@ export function generatePlainTextRules(
 ): string {
   const lines: string[] = [];
   for (const rule of rules) {
-    const r = rule as Record<string, unknown>;
-    const rawVal = r.query ?? r.keyword ?? r.searchTerm ?? r.text ?? r.candidateTerm ?? r.term ?? '';
-    const rawStr = String(rawVal).trim();
-    const rawTerm = stripTerm(rawStr);
-    if (rawTerm.length === 0) continue;
-
-    const rawMatch = String(r.matchType ?? r.recommendedMatchType ?? '').toUpperCase();
-    const isExactLocked = r.verdict === 'EXACT_BRACKET_LOCK' || Boolean(r.hasCollision);
-    let matchType = rawMatch;
-    if (!matchType) {
-      if (rawStr.startsWith('[') && rawStr.endsWith(']')) matchType = 'EXACT';
-      else if (rawStr.startsWith('"') && rawStr.endsWith('"')) matchType = 'PHRASE';
-      else matchType = isExactLocked ? 'EXACT' : 'BROAD';
-    } else if (isExactLocked) {
-      matchType = 'EXACT';
-    }
-
-    const formatted =
-      matchType === 'EXACT' ? `[${rawTerm}]` :
-      matchType === 'PHRASE' ? `"${rawTerm}"` :
-      rawTerm;
-
-    lines.push(formatted);
+    const { cleanTerm, isExact, isPhrase } = extractRuleDetails(rule as CandidateRuleInput);
+    if (cleanTerm.length === 0) continue;
+    lines.push(isExact ? `[${cleanTerm}]` : isPhrase ? `"${cleanTerm}"` : cleanTerm);
   }
-  return lines.filter((line) => line.trim().length > 0).join('\n');
+  return lines.join('\n');
 }
 
 /** Generates Google Ads Editor TSV: Campaign \t Ad Group \t Keyword \t Criterion Type */
@@ -129,7 +124,7 @@ export function generateGoogleAdsEditorTsv(
   rules: readonly CandidateRuleInput[],
   options: GoogleAdsExportOptions = {}
 ): string {
-  const rows = ['Campaign\tAd Group\tKeyword\tCriterion Type'];
+  const rows = [`Campaign\tAd Group\t${options.keywordHeader ?? 'Keyword'}\tCriterion Type`];
   for (const rule of rules) {
     const { cleanTerm, isExact, isPhrase, campaignId, adGroupId } = extractRuleDetails(rule);
     const campaign = sanitizeTsv(campaignId || options.defaultCampaign || '');

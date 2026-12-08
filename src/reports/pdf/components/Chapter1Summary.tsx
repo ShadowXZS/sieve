@@ -14,6 +14,31 @@ import { MetricCardsGrid } from './MetricCardsGrid.tsx';
 import { PdfFooter } from './PdfFooter.tsx';
 import { normalizeCurrencySymbol, type SupportedCurrency } from '../../../utils/currency.ts';
 
+function replaceWasteCaption(node: React.ReactNode): React.ReactNode {
+  if (typeof node === 'string') return node.replace('non-converting tokens', 'unique search terms evaluated');
+  if (Array.isArray(node)) return node.map((child) => replaceWasteCaption(child));
+  if (React.isValidElement<{ children?: React.ReactNode }>(node) && node.props.children !== undefined) {
+    const ch = node.props.children;
+    if (Array.isArray(ch)) return React.cloneElement(node, undefined, ...ch.map((c) => replaceWasteCaption(c)));
+    return React.cloneElement(node, undefined, replaceWasteCaption(ch));
+  }
+  return node;
+}
+
+export function renderMetricCardsWithUniqueLabel(
+  analytics: ExecutiveAnalytics,
+  reallocation: ReallocationModel,
+  wastePercentage: number,
+  kpi?: KPISummary
+): React.ReactElement {
+  const extKpi = kpi as (KPISummary & { totalUniqueQueries?: number; uniqueQueriesAggregated?: number }) | undefined;
+  const totalUniqueQueries = extKpi?.totalUniqueQueries ?? extKpi?.uniqueQueriesAggregated ?? analytics.wasteBleed.candidateCount;
+  const syncedAnalytics: ExecutiveAnalytics = totalUniqueQueries !== analytics.wasteBleed.candidateCount
+    ? { ...analytics, wasteBleed: { ...analytics.wasteBleed, candidateCount: totalUniqueQueries } }
+    : analytics;
+  return replaceWasteCaption(MetricCardsGrid({ analytics: syncedAnalytics, reallocation, wastePercentage }) as React.ReactElement) as React.ReactElement;
+}
+
 export interface Chapter1Props {
   organizationTitle: string;
   accentColor: string;
@@ -74,11 +99,7 @@ export const Chapter1Summary: React.FC<Chapter1Props> = ({
         </Text>
       </View>
 
-      <MetricCardsGrid
-        analytics={reconciled.analytics}
-        reallocation={reconciled.reallocation}
-        wastePercentage={reconciled.wastePct}
-      />
+      {renderMetricCardsWithUniqueLabel(reconciled.analytics, reconciled.reallocation, reconciled.wastePct, kpi)}
 
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Account Health & Quality Diagnostics</Text>

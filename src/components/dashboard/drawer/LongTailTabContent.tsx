@@ -71,7 +71,7 @@ export const LongTailTabContent: React.FC<LongTailTabContentProps> = ({
           <div className="col-span-4">Shared Root Token</div>
           <div className="col-span-2 text-center">Queries</div>
           <div className="col-span-2 text-center">Clicks</div>
-          <div className="col-span-2 text-right">Waste</div>
+          <div className="col-span-2 text-right pr-4">Waste</div>
           <div className="col-span-2 text-right">Action</div>
         </div>
 
@@ -99,7 +99,7 @@ export const LongTailTabContent: React.FC<LongTailTabContentProps> = ({
                   <div className="col-span-2 text-center tabular-nums text-zinc-400">
                     {rt.total_clicks}
                   </div>
-                  <div className="col-span-2 text-right tabular-nums font-semibold text-rose-400">
+                  <div className="col-span-2 text-right pr-4 tabular-nums font-semibold text-rose-400">
                     {formatCurrency(rt.waste, currency)}
                   </div>
                   <div className="col-span-2 flex justify-end">
