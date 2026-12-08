@@ -131,15 +131,33 @@ describe('FileDropzone & CSV Ingestion Flow', () => {
     );
   });
 
-  test('ArchivalNoticeBanner -> renders un-dismissible amber warning card directly above FileDropzone', () => {
+  test('ArchivalNoticeBanner -> renders un-dismissible transparency banner with exact copy and accessibility attributes directly above FileDropzone', () => {
     cleanup();
     const { container } = render(<FileDropzone />);
-    const banner = container.querySelector('[data-testid="archival-notice-banner"]')!;
+    const banner = container.querySelector('[data-testid="archival-notice-banner"]') as HTMLElement;
     const dropzone = container.querySelector('[data-testid="file-dropzone"]')!;
 
     assert.ok(Boolean(banner.compareDocumentPosition(dropzone) & Node.DOCUMENT_POSITION_FOLLOWING), 'Dropzone must follow banner in DOM order');
-    assert.ok(screen.getByText(/This is a project created through AI/i), 'Advisory notice copy must render');
-    for (const cls of ['border-amber-500/40', 'bg-amber-950/20', 'text-amber-200']) {
+    assert.strictEqual(banner.getAttribute('role'), 'region', 'Banner must expose region landmark role');
+
+    const heading = banner.querySelector('h2') as HTMLElement;
+    assert.ok(heading && heading.id, 'Banner must render an <h2> with a non-empty id');
+    assert.strictEqual(banner.getAttribute('aria-labelledby'), heading.id, 'Banner aria-labelledby must reference the <h2> id');
+    assert.strictEqual(heading.textContent?.trim(), 'Development Transparency & Local-Compute Notice', 'Heading copy must match verbatim');
+
+    const pill = screen.getByText('0 B EGRESS • WASM LOCAL');
+    for (const cls of ['border-emerald-500/30', 'bg-emerald-500/10', 'text-emerald-300']) {
+      assert.ok(pill.className.includes(cls), `Status pill must apply ${cls}`);
+    }
+
+    const paragraphs = Array.from(banner.querySelectorAll('p')).map((p) => p.textContent?.replace(/\s+/g, ' ').trim());
+    assert.deepEqual(paragraphs, [
+      'This project was built using AI-assisted engineering workflows, and its core analytics engine has been audited against independent Python Decimal micro-unit benchmarks across 100,000- and 200,000-row datasets. At runtime, the application executes deterministically inside your browser with no AI models processing your data.',
+      'Operational Advisory: Use these audit findings as an analytical reference and always review exported negative keyword lists and bid recommendations in Google Ads Editor before applying changes to live campaigns.',
+      'Local-First Privacy (0 B Outbound Transfer): Because SIEVE runs locally in browser WebAssembly memory with active outbound network interception, your raw search term reports, spend metrics, and queries remain on your device with zero data egress or external telemetry.',
+    ], 'All three verbatim disclosure paragraphs must render');
+
+    for (const cls of ['max-w-3xl', 'mx-auto', 'mb-6', 'bg-zinc-900/85', 'border-amber-500/35', 'border-l-4', 'border-l-amber-400']) {
       assert.ok(banner.className.includes(cls), `Banner must apply ${cls}`);
     }
     assert.strictEqual(banner.querySelectorAll('button').length, 0, 'Banner must remain un-dismissible with zero buttons');

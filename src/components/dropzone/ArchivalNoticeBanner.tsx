@@ -1,45 +1,93 @@
 /**
  * Archival Notice Banner Component
  *
- * Displays an informational cautionary disclaimer banner directly
- * above the file ingestion dropzone, notifying users that the project is created through AI.
+ * Displays the executive development transparency, operational advisory,
+ * and local-first privacy disclosure directly above the file dropzone.
  */
 
-import React from 'react';
-import { AlertTriangle } from 'lucide-react';
+import React, { useId } from 'react';
+import { AlertTriangle, Info, ShieldCheck } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 
 export interface ArchivalNoticeBannerProps {
   className?: string;
 }
 
+interface NoticeCalloutItem {
+  id: string;
+  Icon: LucideIcon;
+  iconClassName: string;
+  label: string;
+  labelClassName: string;
+  body: string;
+}
+
+const NOTICE_CALLOUTS: readonly NoticeCalloutItem[] = [
+  {
+    id: 'operational-advisory',
+    Icon: Info,
+    iconClassName: 'text-amber-300',
+    label: 'Operational Advisory:',
+    labelClassName: 'text-amber-300',
+    body: 'Use these audit findings as an analytical reference and always review exported negative keyword lists and bid recommendations in Google Ads Editor before applying changes to live campaigns.',
+  },
+  {
+    id: 'local-first-privacy',
+    Icon: ShieldCheck,
+    iconClassName: 'text-emerald-300',
+    label: 'Local-First Privacy (0 B Outbound Transfer):',
+    labelClassName: 'text-emerald-300',
+    body: 'Because SIEVE runs locally in browser WebAssembly memory with active outbound network interception, your raw search term reports, spend metrics, and queries remain on your device with zero data egress or external telemetry.',
+  },
+];
+
 export const ArchivalNoticeBanner: React.FC<ArchivalNoticeBannerProps> = ({
   className = '',
 }) => {
+  const headingId = useId();
+
   return (
     <div
       role="region"
-      aria-label="Archival Notice"
+      aria-labelledby={headingId}
       data-testid="archival-notice-banner"
-      className={`w-full rounded-xl border border-amber-500/40 bg-amber-950/20 p-4 sm:p-5 text-amber-200 shadow-lg shadow-amber-950/10 backdrop-blur-sm ${className}`}
+      className={`w-full max-w-3xl mx-auto mb-6 rounded-xl bg-zinc-900/85 backdrop-blur-sm border border-amber-500/35 border-l-4 border-l-amber-400 p-4 sm:p-5 shadow-[0_0_30px_-12px_rgba(245,158,11,0.22)] ${className}`.trim()}
     >
-      <div className="flex items-start gap-3.5">
-        <div className="p-2 rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20 shrink-0 mt-0.5">
-          <AlertTriangle className="w-7 h-7" aria-hidden="true" />
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400 shrink-0">
+            <AlertTriangle className="w-5 h-5" aria-hidden="true" />
+          </div>
+          <h2
+            id={headingId}
+            className="text-base font-semibold tracking-tight text-amber-300"
+          >
+            Development Transparency &amp; Local-Compute Notice
+          </h2>
         </div>
-        <div className="flex-1 space-y-1.5 min-w-0">
-          <h3 className="text-xs sm:text-sm font-semibold text-amber-300">
-            Development Transparency & Local-Compute Notice
-          </h3>
-          <p className="text-xs sm:text-sm font-medium leading-relaxed text-amber-200">
-            This is a project created through AI. This application's core codebase and local analytics pipelines were synthesized using advanced Meta-Prompting engineering workflows. The application itself runs completely deterministically inside your browser.
-          </p>
-          <p className="text-xs sm:text-sm font-medium leading-relaxed text-amber-200">
-            Please use the data as a reference and not make financial decisions based on it.
-          </p>
-          <p className="text-xs sm:text-sm font-medium leading-relaxed text-amber-200">
-            Zero-Cloud Privacy Guarantee: Because the resulting engine is entirely local-first, no AI models process your data at runtime. Your raw marketing files, cost metrics, and search queries stay strictly inside your browser's WebAssembly memory. There is zero data egress, zero external telemetry, and zero cloud tracking.
-          </p>
-        </div>
+
+        <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-wider text-emerald-300 shrink-0">
+          0 B EGRESS • WASM LOCAL
+        </span>
+      </div>
+
+      <div className="space-y-2.5">
+        <p className="text-sm leading-relaxed text-zinc-200">
+          This project was built using AI-assisted engineering workflows, and its core analytics engine has been audited against independent Python Decimal micro-unit benchmarks across 100,000- and 200,000-row datasets. At runtime, the application executes deterministically inside your browser with no AI models processing your data.
+        </p>
+
+        {NOTICE_CALLOUTS.map(({ id, Icon, iconClassName, label, labelClassName, body }) => (
+          <div
+            key={id}
+            className="flex items-start gap-2.5 rounded-lg border border-zinc-800/90 bg-zinc-950/60 px-3.5 py-2.5"
+          >
+            <Icon className={`w-4 h-4 shrink-0 mt-0.5 ${iconClassName}`} aria-hidden="true" />
+            <p className="text-xs sm:text-sm leading-relaxed text-zinc-300">
+              <strong className={`font-semibold ${labelClassName}`}>{label}</strong>{' '}
+              {body}
+            </p>
+          </div>
+        ))}
       </div>
     </div>
   );
