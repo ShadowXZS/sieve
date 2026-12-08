@@ -114,13 +114,14 @@ function toSearchTerms(list: readonly PersistedNegativeKeyword[]): SearchTermRec
     const q = (k.keyword || `term_${idx}`) as QueryString;
     const clicks = (k.clicks ?? 0) as ClickCount;
     const spendMicros = toMicros(k.cost !== undefined ? k.cost : (k.marginalWaste !== undefined ? k.marginalWaste : 0));
-    const revRaw = (k as { revenue?: number }).revenue;
+    const kRev = k as { revenue?: number; revenueMicros?: number | bigint };
+    const revMicros = kRev.revenueMicros !== undefined ? (BigInt(Math.round(Number(kRev.revenueMicros))) as CurrencyMicros) : toMicros(typeof kRev.revenue === 'number' ? kRev.revenue : 0);
     return {
       rawQuery: q, normalizedQuery: normalizeQueryKey(q) as QueryString,
       campaignName: k.firstSeenCampaign || k.campaignId || 'campaign', adGroupName: k.adGroupId || 'adgroup',
       matchType: (k.matchType ? k.matchType.toUpperCase() as PlatformMatchType : 'BROAD'),
       clicks, impressions: 0 as ImpressionCount, conversions: k.conversions ?? 0,
-      spendMicros, revenueMicros: toMicros(typeof revRaw === 'number' ? revRaw : 0),
+      spendMicros, revenueMicros: revMicros,
       averageCpcMicros: clicks > 0 ? ((spendMicros / BigInt(Math.round(clicks))) as CurrencyMicros) : (0n as CurrencyMicros),
       hasCollision: Boolean(k.hasCollision),
     };
@@ -132,13 +133,16 @@ function deriveDomainMetrics(keywords: PersistedNegativeKeyword[], thresholds: S
   let totalConfidence = 0;
   for (const k of keywords) {
     if (k.cost !== undefined && k.conversions !== undefined) k.marginalWaste = calculateMarginalWaste(k.cost, k.conversions, targetCPA, k.marginalWaste, currency);
-    if (!applyFilter || ((k.confidenceScore ?? 0) >= minConf && (k.marginalWaste ?? 0) <= maxWaste)) { filtered.push(k); totalConfidence += (k.confidenceScore ?? 0); }
+    if (!applyFilter || ((k.confidenceScore ?? 0) >= minConf && (k.marginalWaste ?? 0) <= maxWaste)) filtered.push(k);
+    totalConfidence += (k.confidenceScore ?? 0);
   }
-  const active = applyFilter && filtered.length > 0 ? filtered : keywords;
+  const active = keywords;
   const searchTerms = toSearchTerms(active), rawBase = econometricEngine.computeLiveBaselineMetrics(searchTerms);
-  const baseSpendM = accountBaseline?.totalSpendMicros !== undefined ? BigInt(accountBaseline.totalSpendMicros) : rawBase.totalSpendMicros;
-  const baseRevM = accountBaseline?.totalConvValueMicros !== undefined ? BigInt(accountBaseline.totalConvValueMicros) : (accountBaseline?.totalConvValue !== undefined ? toMicros(accountBaseline.totalConvValue) : rawBase.totalRevenueMicros);
-  const baseConvs = accountBaseline?.totalConversionsMicros !== undefined ? Number(accountBaseline.totalConversionsMicros) / 1e6 : (accountBaseline?.totalConversions ?? rawBase.totalConversions);
+  const baseExt = accountBaseline as (AccountBaseline & { totalRevenueMicros?: bigint | number; total_conv_value_micros?: bigint | number }) | undefined;
+  const baseSpendM = baseExt?.totalSpendMicros !== undefined ? BigInt(baseExt.totalSpendMicros) : rawBase.totalSpendMicros;
+  const rawBaseRev = baseExt?.totalConvValueMicros ?? baseExt?.total_conv_value_micros ?? baseExt?.totalRevenueMicros;
+  const baseRevM = rawBaseRev !== undefined && Number(rawBaseRev) > 0 ? BigInt(Math.round(Number(rawBaseRev))) : (baseExt?.totalConvValue !== undefined ? toMicros(baseExt.totalConvValue) : rawBase.totalRevenueMicros);
+  const baseConvs = baseExt?.totalConversionsMicros !== undefined ? Number(baseExt.totalConversionsMicros) / 1e6 : (baseExt?.totalConversions ?? rawBase.totalConversions);
   const baselineMetrics: BaselineAccountMetrics = baseSpendM > 0n && baseConvs >= 0 ? {
     ...rawBase, totalSpendMicros: baseSpendM as CurrencyMicros, totalRevenueMicros: baseRevM as CurrencyMicros, totalConversions: baseConvs,
     baselineCpaMicros: (baseConvs > 0 ? BigInt(Math.round(Number(baseSpendM) / baseConvs)) : 0n) as CurrencyMicros, baselineRoas: baseSpendM > 0n && baseConvs > 0 ? Number(baseRevM) / Number(baseSpendM) : 0,
@@ -153,8 +157,8 @@ function deriveDomainMetrics(keywords: PersistedNegativeKeyword[], thresholds: S
       continue;
     }
     if (term.clicks > 0 && term.clicks < minClicks) highRiskClicks += term.clicks;
-    const conf = k.confidenceScore ?? 0, isConfirmed = conf >= 0.90 && term.spendMicros >= targetCpaMicros, isLow = (term.clicks > 0 && term.clicks < minClicks) || (targetCpaMicros > 0n && term.spendMicros < targetCpaMicros);
-    if (!isConfirmed && (isLow || conf <= 0.85 || (ceiling > 0n && term.averageCpcMicros >= ceiling))) exploratorySpendMicros = (exploratorySpendMicros + term.spendMicros) as CurrencyMicros;
+    const conf = k.confidenceScore ?? 0, isConfirmed = conf >= Math.max(0.85, minConf) && term.spendMicros >= targetCpaMicros, isLow = (term.clicks > 0 && term.clicks < minClicks) || (targetCpaMicros > 0n && term.spendMicros < targetCpaMicros);
+    if (!isConfirmed && (isLow || conf < minConf || (ceiling > 0n && term.averageCpcMicros >= ceiling))) exploratorySpendMicros = (exploratorySpendMicros + term.spendMicros) as CurrencyMicros;
     else if (!term.hasCollision) wasteSpendMicros = (wasteSpendMicros + term.spendMicros) as CurrencyMicros;
   }
   const securedSpendMicros = (totalSpendMicros >= (wasteSpendMicros + exploratorySpendMicros) ? (totalSpendMicros - wasteSpendMicros - exploratorySpendMicros) : 0n) as CurrencyMicros;

@@ -122,9 +122,10 @@ export function getAnalyticsSnapshotContext(analytics: ExecutiveAnalytics): Anal
 
 function resolveBaselineNumbers(source?: AccountBaseline): { spend: number; convs: number; rev: number } | null {
   if (!source) return null;
+  const ext = source as AccountBaseline & { totalRevenueMicros?: bigint | number; total_conv_value_micros?: bigint | number };
   const spend = toDollars(source.totalSpendMicros) ?? (typeof source.totalSpend === 'number' && Number.isFinite(source.totalSpend) ? source.totalSpend : undefined);
   const convs = toDollars(source.totalConversionsMicros) ?? (typeof source.totalConversions === 'number' && Number.isFinite(source.totalConversions) ? source.totalConversions : undefined);
-  const rev = toDollars(source.totalConvValueMicros) ?? (typeof source.totalConvValue === 'number' && Number.isFinite(source.totalConvValue) ? source.totalConvValue : undefined);
+  const rev = toDollars(ext.totalConvValueMicros ?? ext.total_conv_value_micros ?? ext.totalRevenueMicros) ?? (typeof source.totalConvValue === 'number' && Number.isFinite(source.totalConvValue) ? source.totalConvValue : undefined);
   if (spend === undefined && convs === undefined && rev === undefined) return null;
   return { spend: Math.max(0, spend ?? 0), convs: Math.max(0, convs ?? 0), rev: Math.max(0, rev ?? 0) };
 }
@@ -162,18 +163,15 @@ export function reconcilePdfSnapshot(input: {
   const highRiskClicks = kpi?.exploratoryClicks ?? metrics?.highRiskClicks ?? kpi?.highRiskClicks ?? analytics.exploratoryRisk.highRiskClicks;
   const optimalBidCeiling = toDollars(metrics?.optimalBidCeilingMicros) ?? analytics.exploratoryRisk.optimalBidCeiling;
   const formattedWaste = formatCurrency(wasteAmount, currency);
-  const protectedConflictsCount = ctx?.protectedConflictsCount ?? kpi?.exactLockedCount ?? analytics.safeListProtection.exactLockedCount;
+  const protectedConflictsCount = ctx?.protectedConflictsCount ?? (analytics.safeListProtection.exactLockedCount > 0 ? analytics.safeListProtection.exactLockedCount : (kpi?.exactLockedCount ?? 0));
 
-  const reconciledAnalytics: ExecutiveAnalytics = {
-    ...analytics,
-    wasteBleed: { ...analytics.wasteBleed, amount: wasteAmount, formatted: formattedWaste, cpaDrag, formattedCpaDrag: formatCurrency(cpaDrag, currency), candidateCount: kpi?.totalKeywords || analytics.wasteBleed.candidateCount },
-    safeListProtection: { ...analytics.safeListProtection, protectedConversions, securedRevenue, formattedSecuredRevenue: formatCurrency(securedRevenue, currency), collisionCount: kpi?.collisionCount ?? analytics.safeListProtection.collisionCount, exactLockedCount: protectedConflictsCount },
-    exploratoryRisk: { ...analytics.exploratoryRisk, highRiskClicks, optimalBidCeiling, formattedOptimalBidCeiling: formatCurrency(optimalBidCeiling, currency), highRiskSpend: exploratorySpend, formattedHighRiskSpend: formatCurrency(exploratorySpend, currency) },
-    reallocationYield: { ...analytics.reallocationYield, incrementalConversions, annualizedRecovery, formattedAnnualizedRecovery: formatCurrency(annualizedRecovery, currency), roasLiftPercent: metrics?.roasLiftPercent != null ? Math.round(metrics.roasLiftPercent * 10) / 10 : Math.round((reallocation.roasLiftPercent || 0) * 10) / 10 },
-    spendWaterfall: { totalSpend, formattedTotalSpend: formatCurrency(totalSpend, currency), securedSpend, formattedSecuredSpend: formatCurrency(securedSpend, currency), securedPct, exploratorySpend, formattedExploratorySpend: formatCurrency(exploratorySpend, currency), exploratoryPct, wasteSpend: wasteAmount, formattedWasteSpend: formattedWaste, wastePct },
-  };
   const baselineConvs = Math.max(0, reallocation.projectedConversions - reallocation.incrementalConversions);
-  const shouldHydrateBaseline = Boolean(liveBase && liveBase.spend > 0 && (liveBase.convs > 0 || reallocation.currentCPA === 0) && (reallocation.currentCPA === 0 || baselineConvs <= 0.01));
+  const shouldHydrateBaseline = Boolean(
+    liveBase &&
+      liveBase.spend > 0 &&
+      (liveBase.convs > 0 || reallocation.currentCPA === 0) &&
+      (reallocation.currentCPA === 0 || baselineConvs <= 0.01 || (liveBase.rev > 0 && reallocation.currentROAS === 0))
+  );
   const nextConvs = Math.round((baselineConvs + incrementalConversions) * 100) / 100;
   const reconciledReallocation: ReallocationModel = shouldHydrateBaseline && liveBase
     ? calculateReallocationModel({ recoveredWaste: wasteAmount, marginalCPA: reallocation.marginalCPA > 0 ? reallocation.marginalCPA : 50, baselineSpend: liveBase.spend, baselineConversions: liveBase.convs, baselineRevenue: liveBase.rev })
@@ -182,6 +180,18 @@ export function reconcilePdfSnapshot(input: {
         projectedCPA: nextConvs > 0 ? Math.max(0, (liveBase?.spend ?? (reallocation.currentCPA > 0 ? reallocation.currentCPA * baselineConvs : totalSpend)) - wasteAmount) / nextConvs : 0,
         conversionLiftPercent: baselineConvs > 0 ? (incrementalConversions / baselineConvs) * 100 : reallocation.conversionLiftPercent,
       };
+  const roasLiftPercent = reconciledReallocation.roasLiftPercent > 0
+    ? Math.round(reconciledReallocation.roasLiftPercent * 10) / 10
+    : (metrics?.roasLiftPercent != null ? Math.round(metrics.roasLiftPercent * 10) / 10 : Math.round((reconciledReallocation.roasLiftPercent || 0) * 10) / 10);
+
+  const reconciledAnalytics: ExecutiveAnalytics = {
+    ...analytics,
+    wasteBleed: { ...analytics.wasteBleed, amount: wasteAmount, formatted: formattedWaste, cpaDrag, formattedCpaDrag: formatCurrency(cpaDrag, currency), candidateCount: kpi?.totalKeywords || analytics.wasteBleed.candidateCount },
+    safeListProtection: { ...analytics.safeListProtection, protectedConversions, securedRevenue, formattedSecuredRevenue: formatCurrency(securedRevenue, currency), collisionCount: kpi?.collisionCount ?? analytics.safeListProtection.collisionCount, exactLockedCount: protectedConflictsCount },
+    exploratoryRisk: { ...analytics.exploratoryRisk, highRiskClicks, optimalBidCeiling, formattedOptimalBidCeiling: formatCurrency(optimalBidCeiling, currency), highRiskSpend: exploratorySpend, formattedHighRiskSpend: formatCurrency(exploratorySpend, currency) },
+    reallocationYield: { ...analytics.reallocationYield, incrementalConversions, annualizedRecovery, formattedAnnualizedRecovery: formatCurrency(annualizedRecovery, currency), roasLiftPercent, efficiencyMultiplier: Math.round(reconciledReallocation.efficiencyMultiplier * 100) / 100 },
+    spendWaterfall: { totalSpend, formattedTotalSpend: formatCurrency(totalSpend, currency), securedSpend, formattedSecuredSpend: formatCurrency(securedSpend, currency), securedPct, exploratorySpend, formattedExploratorySpend: formatCurrency(exploratorySpend, currency), exploratoryPct, wasteSpend: wasteAmount, formattedWasteSpend: formattedWaste, wastePct },
+  };
   return { analytics: reconciledAnalytics, reallocation: reconciledReallocation, wastePct, securedPct, exploratoryPct, protectedConflictsCount };
 }
 

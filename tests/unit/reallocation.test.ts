@@ -4,12 +4,14 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
-import { calculateReallocationModel, calculateCapitalEfficiency, formatCurrency, type ReallocationModel } from '../../src/reports/reallocation.ts';
+import { calculateReallocationModel, calculateCapitalEfficiency, formatCurrency, reconcilePdfSnapshot, type ReallocationModel } from '../../src/reports/reallocation.ts';
 import { AuditOnePager, type AuditOnePagerProps } from '../../src/reports/pdf/AuditOnePager.tsx';
 import { ForensicDeck, type ForensicDeckProps } from '../../src/reports/pdf/ForensicDeck.tsx';
 import { generatePdfBlob, verifyPdfSignature, downloadPdfBlob } from '../../src/reports/pdf/renderer.ts';
+import { computeExecutiveAnalytics } from '../../src/utils/executiveAnalytics.ts';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
 import type { KPISummary } from '../../src/state/useSieveStore.ts';
+import type { CurrencyMicros } from '../../src/domain/types/index.ts';
 
 const MOCK_KPI: KPISummary = { totalKeywords: 150, totalWaste: 18450.75, collisionCount: 4, avgConfidence: 0.92, exactLockedCount: 28 };
 const MOCK_KEYWORDS: PersistedNegativeKeyword[] = [
@@ -197,9 +199,35 @@ describe('Forensic Econometric Audit Fixes (Issues 1, 2, 3, 4, 5)', () => {
     render(React.createElement(ExportDefModal, { isOpen: true, onClose: () => {} }));
     const preview = document.body.textContent ?? '';
     assert.ok(preview.includes('Campaign\tAd Group\tKeyword Text\tCriterion Type'), 'Default preview must use 4-column Google Ads Editor TSV header');
-    assert.ok(preview.includes('Negative Exact') && preview.includes('Negative Broad'), 'Default preview must emit Google Ads Editor Negative criterion types');
+    assert.ok(preview.includes('[cheap shoes]\tExact') && preview.includes('free download crack\tBroad'), 'Default preview must emit bracketed/explicit match types');
     assert.ok(!preview.includes('noise cancelling headphones comparison'), 'Converting query must be excluded from ExportDefModal negative output');
     assert.ok(screen.getByText(/sieve-google-ads-editor\.tsv/i), 'Primary download/preview label must reference sieve-google-ads-editor.tsv');
+    assert.ok(screen.getByText(/Quick Copy \.txt/i), 'Secondary Quick Copy .txt action must be available');
     cleanup();
+  });
+
+  test('Round 2 Defect 2 -> reconcilePdfSnapshot hydrates totalRevenueMicros (17_238_801_230_000) into 3.23x Current ROAS and 3.27x Projected ROAS', () => {
+    const staleRealloc = calculateReallocationModel({ recoveredWaste: 797439.07, marginalCPA: 50 });
+    const baseline = {
+      totalSpendMicros: 5_335_509_900_000n as CurrencyMicros,
+      totalConversions: 126461.7,
+      totalRevenueMicros: 17_238_801_230_000n as CurrencyMicros,
+      baselineCpaMicros: 42_190_718n as CurrencyMicros,
+      baselineRoas: 17_238_801.23 / 5_335_509.9,
+      source: 'LIVE_INGESTED_DATA' as const,
+    };
+    const kpi: KPISummary = {
+      totalKeywords: 47967,
+      totalWaste: 797439.07,
+      collisionCount: 629,
+      avgConfidence: 0.94,
+      exactLockedCount: 6,
+      baselineMetrics: baseline,
+    };
+    const analytics = computeExecutiveAnalytics([], { targetCPA: 50, minClicks: 9 }, kpi, '$');
+    const rec = reconcilePdfSnapshot({ analytics, reallocation: staleRealloc, currency: '$', kpi });
+    assert.strictEqual(rec.reallocation.currentROAS.toFixed(2), '3.23', 'Current ROAS must hydrate from totalRevenueMicros');
+    assert.strictEqual(rec.reallocation.projectedROAS.toFixed(2), '3.27', 'Projected ROAS must hydrate to 3.27x');
+    assert.strictEqual(rec.analytics.reallocationYield.roasLiftPercent, 1.1, 'Card 4 ROAS lift must reconcile to +1.1%');
   });
 });

@@ -7,7 +7,8 @@ import React from 'react';
 import { AuditOnePager } from '../../src/reports/pdf/AuditOnePager.tsx';
 import { ForensicDeck } from '../../src/reports/pdf/ForensicDeck.tsx';
 import { FormulaCallout } from '../../src/reports/pdf/components/FormulaCallout.tsx';
-import { TopExclusionsTable } from '../../src/reports/pdf/components/TableComponents.tsx';
+import { Chapter3SearchTerms } from '../../src/reports/pdf/components/Chapter3SearchTerms.tsx';
+import { TopExclusionsTable, truncateRuleSafely } from '../../src/reports/pdf/components/TableComponents.tsx';
 import { generatePdfBlob, verifyPdfSignature } from '../../src/reports/pdf/renderer.ts';
 import { calculateReallocationModel, type ReallocationModel } from '../../src/reports/reallocation.ts';
 import { computeExecutiveAnalytics } from '../../src/utils/executiveAnalytics.ts';
@@ -224,5 +225,47 @@ describe('PDF Typography & Responsive Container Layout Specification', () => {
     assert.ok(pdfText.includes('γ = 0.75'), 'Compiled PDF text must preserve lowercase γ = 0.75 (not Γ)');
     assert.ok(pdfText.includes('Δ'), 'Compiled PDF text must preserve Δ glyph');
     assert.ok(pdfText.includes('Marginal CPA ($50.00)') && !pdfText.includes('÷'), 'Compiled PDF must render clean "/" substitution formula without ÷');
+  });
+
+  test('Round 2 Defects 4 & 6 -> PDF table widens SEARCH TERM QUERY to 50%, truncates <= 34 chars, renders EXACT, keeps columns unswapped, and emits zero stray $ delimiters', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const urlKeywords: PersistedNegativeKeyword[] = [
+      { id: 'u1', sha256Hash: 'u1', keyword: 'www.techbuyerforum.org/threads/desk-setup-2026?page=26', matchType: 'broad', clicks: 2077, cost: 6585.95, conversions: 0, marginalWaste: 6585.95, confidenceScore: 0.99, hasCollision: true, createdAt: 1 },
+      { id: 'u2', sha256Hash: 'u2', keyword: 'www.coffeebrewershub.com/tutorials/dial-in-shots?page=6', matchType: 'broad', clicks: 1782, cost: 5911.99, conversions: 0, marginalWaste: 5911.99, confidenceScore: 0.99, hasCollision: true, createdAt: 2 },
+      { id: 'u3', sha256Hash: 'u3', keyword: 'www.officegearlab.com/reviews/best-chairs?page=7', matchType: 'broad', clicks: 1608, cost: 5531.45, conversions: 0, marginalWaste: 5531.45, confidenceScore: 0.99, hasCollision: true, createdAt: 3 },
+    ];
+    for (const kw of urlKeywords) {
+      const truncated = truncateRuleSafely(kw.keyword, 34);
+      assert.ok(truncated.length <= 34 && truncated.endsWith('...'), `Truncated URL "${truncated}" must be <= 34 chars ending with ...`);
+    }
+
+    const tableNodes = flattenTree(TopExclusionsTable({ keywords: urlKeywords, currency: '$', limit: 6, showConfidence: false }));
+    const headerRow = tableNodes.find((n) => Array.isArray(n.props?.children) && n.props!.children.length >= 4 && n.props!.children.map(getNodeText).some((t) => t.includes('Search Term Query')))!;
+    const headerCells = headerRow.props!.children as PdfNode[];
+    assert.strictEqual(getFlattenedStyle(headerCells[0]).width, '50%', 'SEARCH TERM QUERY header must allocate 50% width');
+
+    const kpi: KPISummary = {
+      ...BASE_MOCK_KPI,
+      totalWaste: 797439.07,
+      exactLockedCount: 6,
+      accountBaseline: { totalSpendMicros: 5_335_509_900_000n, totalConvValueMicros: 17_238_801_230_000n, totalConversionsMicros: 126_461_700_000n },
+    };
+    const realloc = calculateReallocationModel({ recoveredWaste: 797439.07, marginalCPA: 50, baselineSpend: 5335509.90, baselineConversions: 126461.70, baselineRevenue: 17238801.23 });
+    const analytics = computeExecutiveAnalytics(urlKeywords, { ...BASE_MOCK_THRESHOLDS, targetCPA: 50 }, kpi, '$');
+
+    const onePagerBlob = await generatePdfBlob(React.createElement(AuditOnePager, { kpi, reallocation: realloc, topKeywords: urlKeywords, analytics }));
+    const onePagerPdfText = execFileSync('pdftotext', ['-', '-'], { input: Buffer.from(await onePagerBlob.arrayBuffer()), encoding: 'utf8' });
+    assert.ok(!onePagerPdfText.includes('$[') && !onePagerPdfText.includes('$='), 'AuditOnePager PDF must contain zero stray LaTeX $ delimiters');
+    assert.ok(!onePagerPdfText.includes('BROAD'), 'Colliding rows in AuditOnePager must render EXACT rather than BROAD');
+    assert.ok(onePagerPdfText.includes('EXACT'), 'AuditOnePager table must render EXACT');
+    assert.ok(!/desko-SD|tutoria\s*SAIAD|besBROAD/.test(onePagerPdfText), 'Truncated URLs must never collide into Column 2');
+    const footerIdx = onePagerPdfText.indexOf('Generated via Sieve');
+    const safetyIdx = onePagerPdfText.indexOf('SAFETY');
+    assert.ok(safetyIdx > 0 && safetyIdx < footerIdx, 'SAFETY header must stay in table header before footer, not displaced to page bottom');
+
+    const ch3Tree = Chapter3SearchTerms({ keywords: urlKeywords, analytics, currency: '$' });
+    const ch3Text = flattenTree(ch3Tree).map(getNodeText).join(' ');
+    assert.ok(ch3Text.includes('Boundary Spread Delta (Δ):'), 'Chapter 3 must render clean Boundary Spread Delta (Δ)');
+    assert.ok(!ch3Text.includes('$['), 'Chapter 3 must contain zero $[ artifacts');
   });
 });

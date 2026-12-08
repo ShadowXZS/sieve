@@ -16,6 +16,7 @@ import { Chapter2Reallocation } from '../../src/reports/pdf/components/Chapter2R
 import { Chapter3SearchTerms } from '../../src/reports/pdf/components/Chapter3SearchTerms.tsx';
 import type { KPISummary, SieveThresholds } from '../../src/state/useSieveStore.ts';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
+import type { CurrencyMicros } from '../../src/domain/types/index.ts';
 
 const MOCK_KPI: KPISummary = { totalWaste: 18450.5, totalKeywords: 142, avgConfidence: 0.94, collisionCount: 7, exactLockedCount: 7, processedRows: 5000 };
 const MOCK_THRESHOLDS: SieveThresholds = { targetCPA: 45, minClicks: 10, minSpend: 50, minConfidence: 0.85 };
@@ -163,5 +164,36 @@ describe('Vector PDF Synchronization & Multi-Currency Engine', () => {
     const ch3Text = collectText(Chapter3SearchTerms({ keywords: mixedKeywords, analytics, currency: '$' }));
     assert.ok(!ch3Text.includes('noise cancelling headphones comparison'), 'Chapter 3 negative table must never render converting head term');
     assert.ok(ch3Text.includes('54,050'), 'Chapter 3 must display canonical 54,050 exploratory clicks');
+  });
+
+  test('Round 2 Defects 2, 4, 5 -> TopExclusionsTable truncates URLs <= 34 chars, renders EXACT for locked rows, and syncs 6 locks & 3.23x/3.27x ROAS', () => {
+    const urlKeywords: PersistedNegativeKeyword[] = [
+      { id: 'u1', sha256Hash: 'u1', keyword: 'www.techbuyerforum.org/threads/desk-setup-2026?page=26', matchType: 'broad', clicks: 2077, cost: 6585.95, conversions: 0, marginalWaste: 6585.95, confidenceScore: 0.99, hasCollision: true, createdAt: 1 },
+      { id: 'u2', sha256Hash: 'u2', keyword: 'www.coffeebrewershub.com/tutorials/dial-in-shots?page=6', matchType: 'broad', clicks: 1782, cost: 5911.99, conversions: 0, marginalWaste: 5911.99, confidenceScore: 0.99, hasCollision: true, createdAt: 2 },
+      ...Array.from({ length: 4 }, (_, i) => ({
+        id: `u_lock_${i}`, sha256Hash: `u_lock_${i}`, keyword: `protected lock term ${i}`, matchType: 'broad' as const,
+        clicks: 40 + i, cost: 200 + i, conversions: 0, marginalWaste: 200 + i, confidenceScore: 0.95, hasCollision: true, createdAt: 3 + i,
+      })),
+    ];
+    const baseline = {
+      totalSpendMicros: 5_335_509_900_000n as CurrencyMicros,
+      totalConversions: 126461.7,
+      totalRevenueMicros: 17_238_801_230_000n as CurrencyMicros,
+      baselineCpaMicros: 42_190_718n as CurrencyMicros,
+      baselineRoas: 3.2309566,
+      source: 'LIVE_INGESTED_DATA' as const,
+    };
+    const kpi: KPISummary = { totalKeywords: 47967, totalWaste: 797439.07, collisionCount: 629, avgConfidence: 0.94, exactLockedCount: 0, baselineMetrics: baseline };
+    const analytics = computeExecutiveAnalytics(urlKeywords, { targetCPA: 50, minClicks: 9 }, kpi, '$');
+    assert.strictEqual(analytics.safeListProtection.exactLockedCount, 6, 'ExecutiveAnalytics must sync exactLockedCount=6 matching Chapter 4 conflict slice');
+
+    const onePagerText = collectText(AuditOnePager({ kpi, reallocation: calculateReallocationModel({ recoveredWaste: 797439.07, marginalCPA: 50 }), topKeywords: urlKeywords, analytics }));
+    assert.ok(onePagerText.includes('3.23x') && onePagerText.includes('3.27x'), 'AuditOnePager must hydrate 3.23x and 3.27x ROAS from totalRevenueMicros');
+    assert.ok(onePagerText.includes('+1.1% ROAS Lift'), `Card 4 must show +1.1% ROAS Lift, got: ${onePagerText}`);
+    assert.ok(onePagerText.includes('6 exact locks'), 'AuditOnePager must show 6 exact locks');
+    assert.ok(onePagerText.includes('www.techbuyerforum.org/threads/...'), 'Long URL must truncate to <= 34 chars ending with ...');
+    assert.ok(!onePagerText.includes('www.techbuyerforum.org/threads/desk-s...'), 'Old 40-char truncation must not appear');
+    assert.ok(onePagerText.includes('exact') || onePagerText.includes('EXACT'), 'Colliding locked row must display EXACT match type');
+    assert.ok(!onePagerText.includes('BROAD'), 'Colliding locked row must not display BROAD match type');
   });
 });

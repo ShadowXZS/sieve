@@ -24,7 +24,7 @@ function truncateInnerWords(inner: string, maxInnerLen: number): string {
  * Truncates search terms and match-type rules safely without splitting `[...]`
  * brackets mid-token or emitting unclosed delimiters.
  */
-export function truncateRuleSafely(raw: string, maxLength: number = 42): string {
+export function truncateRuleSafely(raw: string, maxLength: number = 34): string {
   const trimmed = raw.trim();
   if (trimmed.length <= maxLength) return trimmed;
   if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
@@ -60,60 +60,58 @@ export const TopExclusionsTable: React.FC<TopExclusionsTableProps> = ({
 
   return (
     <View style={styles.table}>
-      <View style={styles.tableHeader}>
-        <Text style={[styles.tableHeaderCell, { width: '34%' }]}>Search Term Query</Text>
-        <Text style={[styles.tableHeaderCell, { width: '14%' }]}>Match Type</Text>
-        <Text style={[styles.tableHeaderCell, { width: '16%', textAlign: 'right' }]}>Clicks</Text>
-        <Text style={[styles.tableHeaderCell, { width: '20%', textAlign: 'right' }]}>Marginal Waste</Text>
-        <Text style={[styles.tableHeaderCell, { width: '16%', textAlign: 'center' }]}>
+      <View style={styles.tableHeader} wrap={false}>
+        <Text style={[styles.tableHeaderCell, { width: '50%', paddingRight: 4 }]}>Search Term Query</Text>
+        <Text style={[styles.tableHeaderCell, { width: '12%' }]}>Match Type</Text>
+        <Text style={[styles.tableHeaderCell, { width: '9%', textAlign: 'right', paddingRight: 4 }]}>Clicks</Text>
+        <Text style={[styles.tableHeaderCell, { width: '15%', textAlign: 'right', paddingRight: 6 }]}>Marginal Waste</Text>
+        <Text style={[styles.tableHeaderCell, { width: '14%', textAlign: 'center' }]}>
           {showConfidence ? 'Confidence' : 'Safety'}
         </Text>
       </View>
 
-      {displayList.map((kw, idx) => (
-        <View
-          key={kw.sha256Hash || kw.id || idx}
-          style={[styles.tableRow, idx % 2 === 0 ? styles.tableRowEven : styles.tableRowOdd]}
-        >
-          <Text style={[styles.tableCellBold, { width: '34%' }]}>
-            {truncateRuleSafely(kw.keyword, 40)}
-          </Text>
-          <Text style={[styles.tableCell, { width: '14%', textTransform: 'uppercase' }]}>
-            {kw.matchType}
-          </Text>
-          <Text style={[styles.tableCell, { width: '16%', textAlign: 'right' }]}>
-            {(kw.clicks || 0).toLocaleString()}
-          </Text>
-          <Text
-            style={[
-              styles.tableCellBold,
-              { width: '20%', textAlign: 'right', color: EXECUTIVE_COLOR_TOKENS.wasteBleed.primary },
-            ]}
+      {displayList.map((kw, idx) => {
+        const displayMatchType = (kw.hasCollision ? 'exact' : (kw.matchType || 'broad')).toUpperCase();
+        return (
+          <View
+            key={kw.sha256Hash || kw.id || idx}
+            wrap={false}
+            style={[styles.tableRow, idx % 2 === 0 ? styles.tableRowEven : styles.tableRowOdd]}
           >
-            {formatCurrency(kw.marginalWaste || 0, currency)}
-          </Text>
-          <Text
-            style={[
-              styles.tableCellBold,
-              {
-                width: '16%',
-                textAlign: 'center',
-                color: showConfidence
-                  ? EXECUTIVE_COLOR_TOKENS.neutral.slate700
-                  : kw.hasCollision
-                  ? EXECUTIVE_COLOR_TOKENS.neutral.pink600
-                  : EXECUTIVE_COLOR_TOKENS.safeList.primary,
-              },
-            ]}
-          >
-            {showConfidence
-              ? `${Math.round((kw.confidenceScore || 0) * 100)}%`
-              : kw.hasCollision
-              ? 'Locked Exact'
-              : 'Safe'}
-          </Text>
-        </View>
-      ))}
+            <View style={{ width: '50%', paddingRight: 4, overflow: 'hidden' }}>
+              <Text style={styles.tableCellBold}>{truncateRuleSafely(kw.keyword, 34)}</Text>
+            </View>
+            <View style={{ width: '12%', overflow: 'hidden' }}>
+              <Text style={styles.tableCell}>{displayMatchType}</Text>
+            </View>
+            <View style={{ width: '9%', paddingRight: 4, overflow: 'hidden' }}>
+              <Text style={[styles.tableCell, { textAlign: 'right' }]}>{(kw.clicks || 0).toLocaleString()}</Text>
+            </View>
+            <View style={{ width: '15%', paddingRight: 6, overflow: 'hidden' }}>
+              <Text style={[styles.tableCellBold, { textAlign: 'right', color: EXECUTIVE_COLOR_TOKENS.wasteBleed.primary }]}>
+                {formatCurrency(kw.marginalWaste || 0, currency)}
+              </Text>
+            </View>
+            <View style={{ width: '14%', overflow: 'hidden' }}>
+              <Text
+                style={[
+                  styles.tableCellBold,
+                  {
+                    textAlign: 'center',
+                    color: showConfidence
+                      ? EXECUTIVE_COLOR_TOKENS.neutral.slate700
+                      : kw.hasCollision
+                      ? EXECUTIVE_COLOR_TOKENS.neutral.pink600
+                      : EXECUTIVE_COLOR_TOKENS.safeList.primary,
+                  },
+                ]}
+              >
+                {showConfidence ? `${Math.round((kw.confidenceScore || 0) * 100)}%` : kw.hasCollision ? 'Locked Exact' : 'Safe'}
+              </Text>
+            </View>
+          </View>
+        );
+      })}
     </View>
   );
 };

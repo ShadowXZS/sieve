@@ -54,7 +54,7 @@ export const Chapter3SearchTerms: React.FC<Chapter3Props> = ({
     dilutedQueriesCount = dilutionSummary.dilutedQueryCount;
     avgInflationText = `${dilutionSummary.averageInflationRatio.toFixed(2)}x`;
     hijackedRows = dilutionSummary.pairs.map((p) => ({
-      query: truncateRuleSafely(String(p.broadQuery || p.exactQuery), 36),
+      query: truncateRuleSafely(String(p.broadQuery || p.exactQuery), 34),
       exactCpc: formatCurrencyMicros(p.exactCpcMicros, activeCurrency),
       broadCpc: formatCurrencyMicros(p.broadCpcMicros, activeCurrency),
       inflationRatio: `${p.cpcInflationRatio.toFixed(2)}x`,
@@ -67,7 +67,7 @@ export const Chapter3SearchTerms: React.FC<Chapter3Props> = ({
     dilutedQueriesCount = dilution.diluted_queries_count;
     avgInflationText = `${dilution.average_cpc_inflation.toFixed(2)}x`;
     hijackedRows = dilution.items.map((i) => ({
-      query: truncateRuleSafely(i.query, 36),
+      query: truncateRuleSafely(i.query, 34),
       exactCpc: formatCurrency(i.exact_cpc, activeCurrency),
       broadCpc: formatCurrency(i.broad_cpc, activeCurrency),
       inflationRatio: `${i.cpc_inflation_ratio.toFixed(2)}x`,
@@ -113,20 +113,20 @@ export const Chapter3SearchTerms: React.FC<Chapter3Props> = ({
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>Top Hijacked Search Terms (Match-Type Dilution)</Text>
           <View style={styles.table}>
-            <View style={styles.tableHeader}>
-              <Text style={[styles.tableHeaderCell, { width: '36%' }]}>Hijacked Search Query</Text>
-              <Text style={[styles.tableHeaderCell, { width: '16%', textAlign: 'right' }]}>Exact CPC</Text>
-              <Text style={[styles.tableHeaderCell, { width: '16%', textAlign: 'right' }]}>Broad CPC</Text>
-              <Text style={[styles.tableHeaderCell, { width: '14%', textAlign: 'right' }]}>Inflation</Text>
-              <Text style={[styles.tableHeaderCell, { width: '18%', textAlign: 'right' }]}>Budget Lost</Text>
+            <View style={[styles.tableHeader, { alignItems: 'center' }]} wrap={false}>
+              <Text style={[styles.tableHeaderCell, { width: '44%', paddingRight: 4 }]}>Hijacked Search Query</Text>
+              <Text style={[styles.tableHeaderCell, { width: '14%', textAlign: 'right' }]}>Exact CPC</Text>
+              <Text style={[styles.tableHeaderCell, { width: '14%', textAlign: 'right' }]}>Broad CPC</Text>
+              <Text style={[styles.tableHeaderCell, { width: '12%', textAlign: 'right' }]}>Inflation</Text>
+              <Text style={[styles.tableHeaderCell, { width: '16%', textAlign: 'right' }]}>Budget Lost</Text>
             </View>
             {hijackedRows.slice(0, 5).map((row, idx) => (
-              <View key={idx} style={[styles.tableRow, idx % 2 === 0 ? styles.tableRowEven : styles.tableRowOdd]}>
-                <Text style={[styles.tableCellBold, { width: '36%' }]}>{row.query}</Text>
-                <Text style={[styles.tableCell, { width: '16%', textAlign: 'right' }]}>{row.exactCpc}</Text>
-                <Text style={[styles.tableCell, { width: '16%', textAlign: 'right', color: EXECUTIVE_COLOR_TOKENS.highRisk.primary }]}>{row.broadCpc}</Text>
-                <Text style={[styles.tableCellBold, { width: '14%', textAlign: 'right', color: EXECUTIVE_COLOR_TOKENS.wasteBleed.primary }]}>{row.inflationRatio}</Text>
-                <Text style={[styles.tableCellBold, { width: '18%', textAlign: 'right', color: EXECUTIVE_COLOR_TOKENS.wasteBleed.primary }]}>{row.budgetLost}</Text>
+              <View key={idx} wrap={false} style={[styles.tableRow, { alignItems: 'center' }, idx % 2 === 0 ? styles.tableRowEven : styles.tableRowOdd]}>
+                <View style={{ width: '44%', paddingRight: 4, overflow: 'hidden' }}><Text style={styles.tableCellBold}>{row.query}</Text></View>
+                <View style={{ width: '14%', overflow: 'hidden' }}><Text style={[styles.tableCell, { textAlign: 'right' }]}>{row.exactCpc}</Text></View>
+                <View style={{ width: '14%', overflow: 'hidden' }}><Text style={[styles.tableCell, { textAlign: 'right', color: EXECUTIVE_COLOR_TOKENS.highRisk.primary }]}>{row.broadCpc}</Text></View>
+                <View style={{ width: '12%', overflow: 'hidden' }}><Text style={[styles.tableCellBold, { textAlign: 'right', color: EXECUTIVE_COLOR_TOKENS.wasteBleed.primary }]}>{row.inflationRatio}</Text></View>
+                <View style={{ width: '16%', overflow: 'hidden' }}><Text style={[styles.tableCellBold, { textAlign: 'right', color: EXECUTIVE_COLOR_TOKENS.wasteBleed.primary }]}>{row.budgetLost}</Text></View>
               </View>
             ))}
           </View>

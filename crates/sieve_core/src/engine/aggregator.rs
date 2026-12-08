@@ -511,7 +511,7 @@ impl SieveEngine {
                 line = &line[..line.len() - 1];
             }
 
-            if !line.is_empty() {
+            if !line.is_empty() && !line.iter().all(|&b| b == 0 || b == b' ' || b == b'\t') {
                 let count = split_fields(line, delim, &mut fields);
                 if count > 0 {
                     let query_field = if mapping.query_col < count {
@@ -1640,6 +1640,7 @@ fn write_escaped_json_str<W: Write>(w: &mut W, bytes: &[u8]) {
             '\n' => { let _ = w.write_str("\\n"); }
             '\r' => { let _ = w.write_str("\\r"); }
             '\t' => { let _ = w.write_str("\\t"); }
+            c if (c as u32) < 0x20 => { let _ = write!(w, "\\u{:04x}", c as u32); }
             _ => { let _ = w.write_char(c); }
         }
     }
@@ -1966,6 +1967,7 @@ mod tests {
         let lt_len_m = eng_multi.aggregate_fragmented_long_tail_micros(50_000_000, &mut lt_multi);
         assert_eq!(&lt_single[..lt_len_s], &lt_multi[..lt_len_m]);
         let lt_json = core::str::from_utf8(&lt_multi[..lt_len_m]).unwrap();
+        assert_eq!(eng_multi.unique_query_count(), 47_967);
         assert!(lt_json.contains(r#""total_long_tail_queries":45000"#));
         assert!(lt_json.contains(r#""total_long_tail_clicks":53982"#));
         assert!(lt_json.contains(r#""total_long_tail_cost_micros":72497890000"#));
@@ -2023,8 +2025,8 @@ mod tests {
         assert!((snapshot.reallocation_yield_convs - 1419.21).abs() < 0.01);
         assert_eq!(snapshot.exploratory_clicks, 54_050);
 
-        // Slider invariant across multiple target CPA and min_clicks settings
-        for (cpa, clicks) in [(25_000_000, 5), (50_000_000, 10), (100_000_000, 20)] {
+        // Slider invariant across multiple target CPA and min_clicks settings (including min_clicks=9)
+        for (cpa, clicks) in [(25_000_000, 5), (50_000_000, 9), (50_000_000, 10), (100_000_000, 20)] {
             let s = engine.compute_audit_snapshot(cpa, clicks);
             assert_eq!(
                 s.secured_micros + s.exploratory_micros + s.waste_micros,

@@ -69,8 +69,12 @@ export function aggregateKeywordsByNormalizedQuery(
 
     const existing = map.get(key);
     if (!existing) {
+      const cleanRule = kw.keyword.replace(/^["[]|["\]]$/g, '').trim();
+      const lockedExact = Boolean(kw.hasCollision);
       map.set(key, {
         ...kw,
+        matchType: lockedExact ? 'exact' : kw.matchType,
+        formattedRule: lockedExact ? `[${cleanRule}]` : kw.formattedRule,
         clicks,
         cost: roundMoney(cost),
         conversions,
@@ -105,65 +109,42 @@ export function computeExecutiveAnalytics(keywords: PersistedNegativeKeyword[], 
 
 export function computeFragmentedLongTail(
   keywords: PersistedNegativeKeyword[],
-  targetCPA: number = 50,
+  _targetCPA: number = 50,
   currency: SupportedCurrency = '$'
-): FragmentedLongTailResult {
-  const safeTargetCPA = typeof targetCPA === 'number' && Number.isFinite(targetCPA) ? Math.max(0, targetCPA) : 50;
-  const rootMap = new Map<string, { query_count: number; total_clicks: number; total_cost: number; total_conversions: number; waste: number }>();
+): FragmentedLongTailResult & { topRoots: LongTailRootTokenRecord[] } {
+  type Bucket = { query_count: number; total_clicks: number; total_cost: number; total_conversions: number; waste: number };
+  const rootMap = new Map<string, Bucket>(), topRootsMap = new Map<string, Bucket>();
+  const bump = (m: Map<string, Bucket>, w: string, clicks: number, cost: number, conv: number) => {
+    const b = m.get(w) || { query_count: 0, total_clicks: 0, total_cost: 0, total_conversions: 0, waste: 0 };
+    b.query_count += 1; b.total_clicks += clicks; b.total_cost += cost; b.total_conversions += conv; b.waste += cost;
+    m.set(w, b);
+  };
 
-  let total_long_tail_queries = 0;
-  let total_long_tail_clicks = 0;
-  let total_long_tail_cost = 0;
-  let total_long_tail_waste = 0;
-
+  let total_long_tail_queries = 0, total_long_tail_clicks = 0, total_long_tail_cost = 0, total_long_tail_waste = 0;
   for (const k of keywords) {
     const clicks = typeof k.clicks === 'number' && Number.isFinite(k.clicks) ? k.clicks : 0;
     const cost = typeof k.cost === 'number' && Number.isFinite(k.cost) ? k.cost : (k.marginalWaste || 0);
     const conv = typeof k.conversions === 'number' && Number.isFinite(k.conversions) ? k.conversions : 0;
-    if (clicks > 2) continue;
+    if (clicks > 2 || conv > 0) continue;
 
-    total_long_tail_queries++;
-    total_long_tail_clicks += clicks;
-    total_long_tail_cost += cost;
-    const waste = conv <= 0 ? cost : Math.max(0, cost - conv * safeTargetCPA);
-    total_long_tail_waste += waste;
-
-    const cleanKw = k.keyword.replace(/[\[\]"']/g, '').toLowerCase();
-    const words = Array.from(new Set(cleanKw.split(/[\s,\-_/]+/).filter((w) => w.length >= 2)));
-
+    total_long_tail_queries++; total_long_tail_clicks += clicks; total_long_tail_cost += cost; total_long_tail_waste += cost;
+    const words = Array.from(new Set(k.keyword.replace(/[\[\]"']/g, '').toLowerCase().split(/[\s,\-_/]+/).filter((w) => w.length >= 2)));
     for (const word of words) {
-      if (isSyntacticStopword(word) || LONG_TAIL_GLUE_STOPWORDS.has(word)) continue;
-      const existing = rootMap.get(word) || { query_count: 0, total_clicks: 0, total_cost: 0, total_conversions: 0, waste: 0 };
-      existing.query_count += 1;
-      existing.total_clicks += clicks;
-      existing.total_cost += cost;
-      existing.total_conversions += conv;
-      existing.waste += waste;
-      rootMap.set(word, existing);
+      if (isSyntacticStopword(word)) continue;
+      bump(topRootsMap, word, clicks, cost, conv);
+      if (!LONG_TAIL_GLUE_STOPWORDS.has(word)) bump(rootMap, word, clicks, cost, conv);
     }
   }
 
-  const root_tokens: LongTailRootTokenRecord[] = Array.from(rootMap.entries())
-    .filter(([_, agg]) => agg.query_count >= 2 && agg.waste > 0)
-    .map(([token, agg]) => ({
-      token,
-      query_count: agg.query_count,
-      total_clicks: agg.total_clicks,
-      total_cost: roundMoney(agg.total_cost, currency),
-      total_conversions: Math.round(agg.total_conversions),
-      waste: roundMoney(agg.waste, currency),
-    }))
-    .sort((a, b) => b.waste - a.waste);
+  const toRecords = (m: Map<string, Bucket>) => Array.from(m.entries()).filter(([, a]) => a.query_count >= 2 && a.waste > 0)
+    .map(([token, a]) => ({ token, query_count: a.query_count, total_clicks: a.total_clicks, total_cost: roundMoney(a.total_cost, currency), total_conversions: Math.round(a.total_conversions), waste: roundMoney(a.waste, currency) }))
+    .sort((a, b) => b.waste - a.waste || a.token.localeCompare(b.token));
 
+  const root_tokens = toRecords(rootMap);
   return {
-    total_long_tail_queries,
-    total_long_tail_clicks,
-    total_long_tail_cost: roundMoney(total_long_tail_cost, currency),
-    total_long_tail_waste: roundMoney(total_long_tail_waste, currency),
-    identified_root_tokens_count: root_tokens.length,
-    root_tokens,
-    stopwords_excluded: true,
-    max_sub_click_threshold: 2,
+    total_long_tail_queries, total_long_tail_clicks, total_long_tail_cost: roundMoney(total_long_tail_cost, currency),
+    total_long_tail_waste: roundMoney(total_long_tail_waste, currency), identified_root_tokens_count: root_tokens.length,
+    root_tokens, topRoots: toRecords(topRootsMap).slice(0, 10), stopwords_excluded: true, max_sub_click_threshold: 2,
   };
 }
 

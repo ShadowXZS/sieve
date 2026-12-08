@@ -14,6 +14,9 @@ import { calculateMarginalWaste, useSieveStore, type SieveThresholds, type KPISu
 import { EconometricEngine } from '../../src/domain/engines/econometric_engine.ts';
 import { parseSearchTermReport } from '../../src/adapters/parsers/search_term_parser.ts';
 import { useFileIngestion } from '../../src/hooks/useFileIngestion.ts';
+import { SieveWorkerCore } from '../../src/workers/sieve.worker.ts';
+import { LongTailBleedCard } from '../../src/components/analytics/LongTailBleedCard.tsx';
+import { ExecutiveDashboard } from '../../src/components/dashboard/ExecutiveDashboard.tsx';
 import { config } from '../../src/config/env.ts';
 import { parseCsvTextToRecords } from '../../src/utils/csvParser.ts';
 import type { PersistedNegativeKeyword } from '../../src/workers/protocol.ts';
@@ -212,4 +215,68 @@ test('useFileIngestion on file > config.maxIngestMb -> transitions lifecycle to 
   const storeState = useSieveStore.getState();
   assert.deepEqual({ slice: sliceCalled, worker: workerCalled, status: storeState.lifecycle.status, ingesting: storeState.isIngesting }, { slice: false, worker: false, status: 'FAILURE', ingesting: false }, 'Oversized file must abort before slicing or worker dispatch');
   assert.ok(storeState.errorMessage?.includes(String(config.maxIngestMb)), 'Error banner must cite maxIngestMb limit');
+});
+
+test('Round 2 Defects 1, 2, 3, 5 -> 100k ingestion retains 47,967 queries, $17.24M conv value (3.23x ROAS), $72,225.62 long-tail roots, and 6 locks under minClicks=9', async () => {
+  cleanup();
+  useSieveStore.getState().reset();
+  const csvBuffer = fsSync.readFileSync(path.resolve(process.cwd(), 'tests/google_ads_search_terms_100k.csv'));
+  const worker = new SieveWorkerCore(0);
+  const { response } = await worker.handleCommand({
+    type: 'INGEST_CSV_CHUNK',
+    requestId: 'r2_100k',
+    sessionId: 'r2_session',
+    chunkBuffer: csvBuffer.buffer.slice(csvBuffer.byteOffset, csvBuffer.byteOffset + csvBuffer.byteLength),
+    isFinal: true,
+    chunkIndex: 0,
+    targetCPA: 50,
+  });
+  assert.strictEqual(response.type, 'INGEST_CHUNK_COMPLETE');
+  if (response.type !== 'INGEST_CHUNK_COMPLETE') return;
+  assert.strictEqual(response.rawRowsEvaluated, 100000, 'Worker must evaluate all 100,000 rows');
+  assert.strictEqual(response.uniqueQueriesAggregated, 47967, 'Worker must aggregate all 47,967 unique normalized queries');
+
+  const preSliderLongTail = computeFragmentedLongTail(response.keywords ?? [], 50, '$');
+  useSieveStore.getState().setLongTailResult(preSliderLongTail);
+
+  useSieveStore.getState().handleParseSuccess({
+    records: response.keywords ?? [],
+    summary: response.telemetry?.baselineMetrics ? { accountBaseline: response.telemetry.baselineMetrics, baselineMetrics: response.telemetry.baselineMetrics } : undefined,
+    sessionId: 'r2_session',
+  });
+  useSieveStore.getState().updateThresholds({ minClicks: 9, confidenceScore: 0.8, targetCPA: 50 });
+
+  const st = useSieveStore.getState();
+  assert.strictEqual(st.keywords.length, 47967, 'Store keywords must retain all 47,967 queries under minClicks=9');
+  assert.strictEqual(st.records.length, 47967, 'Store records must retain all 47,967 queries under minClicks=9');
+  assert.strictEqual(st.kpi.totalSpendMicros, 5_335_509_900_000n, 'Total spend must equal $5,335,509.90');
+  assert.strictEqual(st.kpi.baselineMetrics?.totalConversions, 126461.7, 'Baseline conversions must equal 126,461.70');
+  assert.strictEqual(st.kpi.baselineMetrics?.totalRevenueMicros, 17_238_801_230_000n, 'Total conv value must equal 17,238,801,230,000 micros');
+  assert.strictEqual(st.kpi.baselineMetrics?.baselineRoas.toFixed(2), '3.23', 'Baseline ROAS must equal 3.23x');
+
+  const wf = st.getSpendWaterfall();
+  assert.strictEqual(wf.securedSpendMicros + wf.exploratorySpendMicros + wf.wasteSpendMicros, 5_335_509_900_000n, 'Waterfall must conserve $5,335,509.90 exactly under minClicks=9');
+
+  const ltAnalytics = computeFragmentedLongTail(st.keywords, 50, '$') as ReturnType<typeof computeFragmentedLongTail> & { topRoots?: Array<{ token: string; waste: number }> };
+  assert.deepEqual(
+    { q: ltAnalytics.total_long_tail_queries, c: ltAnalytics.total_long_tail_clicks, w: ltAnalytics.total_long_tail_waste, roots: ltAnalytics.identified_root_tokens_count },
+    { q: 44767, c: 53786, w: 72225.62, roots: 5079 },
+    'TS computeFragmentedLongTail must match 44,767 queries, 53,786 clicks, $72,225.62 waste, and 5,079 roots'
+  );
+  assert.deepEqual(
+    ltAnalytics.topRoots?.slice(0, 4).map((r) => [r.token, r.waste]),
+    [['free', 25110.26], ['reddit', 14362.99], ['how', 14000.9], ['get', 13255.02]],
+    'topRoots must emit free/reddit/how/get long-tail bleed roots'
+  );
+
+  const { container } = render(React.createElement('div', null, React.createElement(ExecutiveDashboard), React.createElement(LongTailBleedCard)));
+  const pillsText = container.querySelector('[data-testid="long-tail-roots-pills"]')?.textContent ?? '';
+  for (const token of ['free', '$25,110.26', 'reddit', '$14,362.99', 'how', '$14,000.90', 'get', '$13,255.02']) {
+    assert.ok(pillsText.includes(token), `TOP BLEED ROOTS pills must include "${token}", got: ${pillsText}`);
+  }
+  assert.ok(!pillsText.includes('desk') && !pillsText.includes('shoes'), 'TOP BLEED ROOTS must never emit head converting terms desk/shoes');
+  const safeCardText = container.querySelector('[data-testid="executive-card-safe"]')?.textContent ?? '';
+  assert.ok(safeCardText.includes('6 locked'), `SAFE-LIST PROTECTED card must display 6 locked matching PDFs, got: ${safeCardText}`);
+  worker.cleanup();
+  cleanup();
 });

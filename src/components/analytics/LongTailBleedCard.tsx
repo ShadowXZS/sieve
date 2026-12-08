@@ -4,9 +4,20 @@
  */
 import React, { useMemo } from 'react';
 import { Layers, ArrowRight, CheckCircle2 } from 'lucide-react';
-import { useSieveStore, formatCurrencyMicros } from '../../state/useSieveStore.ts';
-import type { AggregatedTokenMetric } from '../../domain/types/index.ts';
+import { useSieveStore, formatCurrencyMicros, toMicros } from '../../state/useSieveStore.ts';
+import type { AggregatedTokenMetric, ClickCount, CurrencyMicros, TokenString } from '../../domain/types/index.ts';
+import type { FragmentedLongTailResult, LongTailRootTokenRecord } from '../../workers/protocol.ts';
 import { deriveLongTailBleedModel } from './diagnosticModels.ts';
+
+function toRootMetric(r: LongTailRootTokenRecord): AggregatedTokenMetric {
+  const spend = toMicros(r.waste);
+  const cpc = r.total_clicks > 0 ? ((spend / BigInt(Math.round(r.total_clicks))) as CurrencyMicros) : (0n as CurrencyMicros);
+  return {
+    tokenText: r.token as TokenString, gramDegree: 1, classification: 'INFORMATIONAL',
+    occurrences: r.query_count, subClickQueriesCount: r.query_count, totalClicks: r.total_clicks as ClickCount,
+    totalSpendMicros: spend, conversions: r.total_conversions, wilsonScoreUpperBound: 0.7, wilsonScoreLowerBound: 0, averageCpcMicros: cpc,
+  };
+}
 
 export interface LongTailBleedCardProps {
   className?: string;
@@ -15,18 +26,33 @@ export interface LongTailBleedCardProps {
 
 export const LongTailBleedCard: React.FC<LongTailBleedCardProps> = ({ className = '', onOpenDrawer }) => {
   const store = useSieveStore();
-  const { keywords, filteredKeywords, thresholds, currency, fileLoaded, isLoading, isIngesting, setAnalyticalDrawerOpen } = store;
+  const { keywords, longTailResult, thresholds, currency, fileLoaded, isLoading, isIngesting, setAnalyticalDrawerOpen } = store;
   const storeRoots = (store as { topBleedRoots?: readonly AggregatedTokenMetric[] | null }).topBleedRoots;
   const isPartialExplicit = Boolean((store as { isPartial?: boolean }).isPartial);
 
-  const activeKeywords = useMemo(() => (filteredKeywords.length > 0 ? filteredKeywords : keywords), [filteredKeywords, keywords]);
+  const longTailKeywords = useMemo(() => keywords.filter((k) => (k.clicks ?? 0) <= 2 && (k.conversions ?? 0) <= 0), [keywords]);
+  const { topBleedRoots, totalQueries, totalWasteMicros, isPartialDetected, sharedRootCount } = useMemo(() => {
+    const ext = longTailResult as (FragmentedLongTailResult & { topRoots?: LongTailRootTokenRecord[] }) | null;
+    if (storeRoots) {
+      const m = deriveLongTailBleedModel(longTailKeywords, storeRoots, thresholds.targetCPA ?? 50, isPartialExplicit);
+      return { ...m, sharedRootCount: ext?.identified_root_tokens_count || m.topBleedRoots.length };
+    }
+    if (ext?.topRoots?.length) {
+      const mapped = ext.topRoots.map(toRootMetric);
+      return { topBleedRoots: mapped, totalQueries: ext.total_long_tail_queries, totalWasteMicros: toMicros(ext.total_long_tail_waste), isPartialDetected: isPartialExplicit || keywords.some((k) => (k.clicks ?? 0) > 2), sharedRootCount: ext.identified_root_tokens_count || mapped.length };
+    }
+    if (longTailKeywords.length > 0) {
+      const m = deriveLongTailBleedModel(longTailKeywords, undefined, thresholds.targetCPA ?? 50, isPartialExplicit);
+      return { ...m, isPartialDetected: isPartialExplicit || (m.topBleedRoots.length > 0 && keywords.some((k) => (k.clicks ?? 0) > 2)), sharedRootCount: ext?.identified_root_tokens_count || m.topBleedRoots.length };
+    }
+    if (ext && ext.total_long_tail_queries > 0 && ext.root_tokens.length > 0) {
+      const mapped = ext.root_tokens.slice(0, 10).map(toRootMetric);
+      return { topBleedRoots: mapped, totalQueries: ext.total_long_tail_queries, totalWasteMicros: toMicros(ext.total_long_tail_waste), isPartialDetected: isPartialExplicit, sharedRootCount: ext.identified_root_tokens_count || mapped.length };
+    }
+    return { topBleedRoots: [] as AggregatedTokenMetric[], totalQueries: 0, totalWasteMicros: 0n as CurrencyMicros, isPartialDetected: isPartialExplicit, sharedRootCount: 0 };
+  }, [longTailKeywords, keywords, storeRoots, longTailResult, thresholds.targetCPA, isPartialExplicit]);
 
-  const { topBleedRoots, totalQueries, totalWasteMicros, isPartialDetected } = useMemo(
-    () => deriveLongTailBleedModel(activeKeywords, storeRoots, thresholds.targetCPA ?? 50, isPartialExplicit),
-    [activeKeywords, storeRoots, thresholds.targetCPA, isPartialExplicit]
-  );
-
-  const isStateBlank = !fileLoaded && activeKeywords.length === 0 && !storeRoots?.length;
+  const isStateBlank = !fileLoaded && keywords.length === 0 && !storeRoots?.length && !longTailResult;
   const isStateLoading = isLoading || isIngesting;
   const isStateEmpty = !isStateLoading && !isStateBlank && topBleedRoots.length === 0;
   const handleOpen = () => (onOpenDrawer ? onOpenDrawer() : setAnalyticalDrawerOpen(true, 'long-tail'));
@@ -80,7 +106,7 @@ export const LongTailBleedCard: React.FC<LongTailBleedCardProps> = ({ className 
             </div>
             <div className="flex items-center gap-2 text-xs font-mono tabular-nums text-rose-400 mb-3">
               <span className="inline-block w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
-              <span>{topBleedRoots.length} shared root tokens causing waste</span>
+              <span>{sharedRootCount.toLocaleString()} shared root tokens causing waste</span>
             </div>
 
             {topBleedRoots.length > 0 && (
@@ -113,7 +139,7 @@ export const LongTailBleedCard: React.FC<LongTailBleedCardProps> = ({ className 
       >
         <span className="flex items-center gap-1.5">
           <span>Inspect Root Tokens</span>
-          <span className="text-zinc-500">({topBleedRoots.length})</span>
+          <span className="text-zinc-500">({sharedRootCount.toLocaleString()})</span>
         </span>
         <ArrowRight className="w-3.5 h-3.5 text-zinc-400 group-hover/btn:translate-x-0.5 transition-transform" />
       </button>

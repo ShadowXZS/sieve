@@ -10,8 +10,9 @@ import { config } from '../config/env.ts';
 import type { SessionId } from '../domain/types/index.ts';
 import { useSieveStore } from '../state/useSieveStore.ts';
 import { IngestionWorkerPool, type WorkerIngestMessage, type IngestOptions } from '../workers/worker_pool.ts';
-import { WorkerExecutionError, type PersistedNegativeKeyword } from '../workers/protocol.ts';
+import { WorkerExecutionError, type PersistedNegativeKeyword, type MatchTypeDilutionResult } from '../workers/protocol.ts';
 import { parseCsvTextToRecords } from '../utils/csvParser.ts';
+import { computeFragmentedLongTail } from '../utils/executiveAnalytics.ts';
 
 export interface UseFileIngestionOptions {
   workerPool?: {
@@ -23,13 +24,14 @@ export interface UseFileIngestionOptions {
       targetCPA?: number,
       onProgress?: (msg: WorkerIngestMessage) => void,
       sessionId?: string
-    ) => Promise<{ keywords?: PersistedNegativeKeyword[]; rawRowsEvaluated?: number }>;
+    ) => Promise<{ keywords?: PersistedNegativeKeyword[]; rawRowsEvaluated?: number; workerId?: number }>;
     executeChunk?: (
       taskId: string,
       chunkBuffer: ArrayBuffer,
       isFinal: boolean,
       options?: IngestOptions
-    ) => Promise<{ keywords?: PersistedNegativeKeyword[]; rawRowsEvaluated?: number }>;
+    ) => Promise<{ keywords?: PersistedNegativeKeyword[]; rawRowsEvaluated?: number; workerId?: number }>;
+    execute?: <T = Record<string, unknown>>(command: Record<string, unknown>, targetWorkerId?: number) => Promise<T>;
     terminate?: () => Promise<void>;
   };
   onIngestComplete?: (files: File[]) => void;
@@ -158,18 +160,28 @@ export function useFileIngestion({ workerPool, onIngestComplete }: UseFileIngest
             };
 
             let resKeywords: PersistedNegativeKeyword[] = [];
+            let resWorkerId: number | undefined;
             if ('executeChunk' in pool && typeof pool.executeChunk === 'function') {
               const res = await pool.executeChunk(taskId, chunkBuffer, isFinal, {
                 sessionId: fileSessionId, chunkIndex: chunkIdx, totalChunks,
                 totalBytes: fileSize, bytesProcessed: startByte, targetCPA, onProgress: onWorkerProgress,
               });
               resKeywords = res.keywords || [];
+              resWorkerId = res.workerId;
             } else if ('executeIngestion' in pool && typeof pool.executeIngestion === 'function') {
               const res = await pool.executeIngestion(taskId, chunkBuffer, isFinal, undefined, targetCPA, onWorkerProgress, fileSessionId);
               resKeywords = res.keywords || [];
+              resWorkerId = res.workerId;
             } else {
               const parsed = parseCsvTextToRecords(await file.text(), targetCPA);
               resKeywords = parsed.records || [];
+            }
+
+            if (isFinal && 'execute' in pool && typeof pool.execute === 'function') {
+              try {
+                const dil = await pool.execute<{ result?: MatchTypeDilutionResult }>({ type: 'DETECT_MATCH_TYPE_DILUTION', requestId: `dil_${taskId}`, sessionId: fileSessionId }, resWorkerId);
+                if (dil?.result) useSieveStore.getState().setDilutionResult(dil.result);
+              } catch { /* fallback computed in analytics if worker lacks diagnostics */ }
             }
 
             if (resKeywords.length > 0) allKeywords.push(...resKeywords);
@@ -188,7 +200,22 @@ export function useFileIngestion({ workerPool, onIngestComplete }: UseFileIngest
           }
         }
 
-        if (allKeywords.length > 0) handleParseSuccess({ records: allKeywords, sessionId });
+        if (allKeywords.length > 0) {
+          let totalSpendMicros = 0, totalConvValueMicros = 0, totalConversionsMicros = 0;
+          for (const k of allKeywords) {
+            const kExt = k as PersistedNegativeKeyword & { revenue?: number; revenueMicros?: number };
+            totalSpendMicros += Math.round((k.cost ?? k.marginalWaste ?? 0) * 1_000_000);
+            totalConversionsMicros += Math.round((k.conversions ?? 0) * 1_000_000);
+            totalConvValueMicros += typeof kExt.revenueMicros === 'number' ? kExt.revenueMicros : Math.round((kExt.revenue ?? 0) * 1_000_000);
+          }
+          const st = useSieveStore.getState();
+          st.setLongTailResult(computeFragmentedLongTail(allKeywords, st.thresholds.targetCPA, st.currency));
+          handleParseSuccess({
+            records: allKeywords,
+            summary: { accountBaseline: { totalSpendMicros, totalConvValueMicros, totalConversionsMicros } },
+            sessionId,
+          });
+        }
         setIngesting(false, 100);
         onIngestComplete?.(files);
       } catch (err: unknown) {

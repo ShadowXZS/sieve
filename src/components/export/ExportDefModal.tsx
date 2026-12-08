@@ -13,7 +13,7 @@ import {
   generateAmazonBulkCsv, generatePlainTextRules, validatePlatformConstraints,
   createGoogleAdsBlob, createAmazonBulkBlob, downloadPlatformExport,
 } from '../../formatters/platform_exporters.ts';
-import { copyToClipboard, formatGoogleAdsEditorTSV } from '../../formatters/clipboard.ts';
+import { copyToClipboard } from '../../formatters/clipboard.ts';
 import { generateGoogleAdsScript } from '../../formatters/scripts.ts';
 import { filterKeywordsByPresets } from '../../presets/dictionaries.ts';
 import { scrubKeywordList } from '../../crypto/pii_scrubber.ts';
@@ -32,6 +32,12 @@ export interface ExportDefModalProps {
 }
 
 const stripDelims = (s: string): string => s.replace(/^\[(.*)\]$/, '$1').replace(/^"(.*)"$/, '$1').trim();
+const cleanField = (v: string): string => v.replace(/[\r\n\t]+/g, ' ').trim();
+const formatGoogleEditorTsv = (list: PersistedNegativeKeyword[]): string =>
+  ['Campaign\tAd Group\tKeyword Text\tCriterion Type', ...list.map((kw) => {
+    const t = cleanField(stripDelims(kw.keyword)), isEx = kw.hasCollision || kw.matchType === 'exact', isPh = !isEx && kw.matchType === 'phrase';
+    return `${cleanField(kw.scope?.campaign || kw.firstSeenCampaign || '')}\t${cleanField(kw.scope?.adGroup || kw.adGroupId || '')}\t${isEx ? `[${t}]` : isPh ? `"${t}"` : t}\t${isEx ? 'Exact' : isPh ? 'Phrase' : 'Broad'}`;
+  })].join('\n');
 
 export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose, keywords, safeListKeywords, children }) => {
   const storeKeywords = useSieveStore((s) => s.keywords);
@@ -78,7 +84,7 @@ export const ExportDefModal: React.FC<ExportDefModalProps> = ({ isOpen, onClose,
 
   const validation = useMemo(() => validatePlatformConstraints(scrubbedKeywords), [scrubbedKeywords]);
   const exportPayload = useMemo(() => {
-    if (selectedFormat === 'google_editor') return formatGoogleAdsEditorTSV(scrubbedKeywords);
+    if (selectedFormat === 'google_editor') return formatGoogleEditorTsv(scrubbedKeywords);
     if (selectedFormat === 'amazon_csv') return generateAmazonBulkCsv(scrubbedKeywords);
     if (selectedFormat === 'google_script') return generateGoogleAdsScript(scrubbedKeywords);
     return generatePlainTextRules(scrubbedKeywords);

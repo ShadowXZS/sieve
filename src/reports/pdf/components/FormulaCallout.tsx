@@ -46,7 +46,7 @@ export const FormulaCallout: React.FC<FormulaCalloutProps> = ({
         {`(Recovered Waste (${analytics.wasteBleed.formatted}) / Marginal CPA (${formattedCpa})) ^ 0.75  [γ = 0.75 Cobb-Douglas Damping]`}
       </Text>
 
-      <Text style={styles.formulaOutcome}>
+      <Text style={[styles.formulaOutcome, { fontFamily: CERTIFIED_PDF_FONT }]}>
         = +{incrementalConversions} incremental acquisitions ({analytics.reallocationYield.formattedAnnualizedRecovery} annualized) with zero net budget expansion
       </Text>
     </View>

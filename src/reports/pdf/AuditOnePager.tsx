@@ -59,14 +59,15 @@ export const AuditOnePager: React.FC<AuditOnePagerProps> = ({
   const effectiveNotes = notes && redactPii ? scrubPiiText(notes).scrubbedText : notes;
   const effectiveOrgTitle = organizationTitle && redactPii ? scrubPiiText(organizationTitle).scrubbedText : organizationTitle;
 
+  const effectiveKpi = accountBaseline ? { ...kpi, accountBaseline } : kpi;
   const rawAnalytics = analytics ?? computeExecutiveAnalytics(
     effectiveTopKeywords,
     thresholds || { targetCPA: reallocation.marginalCPA || 50, minClicks: 10, maxMarginalWaste: 100000, confidenceScore: 0.9 },
-    kpi,
+    effectiveKpi,
     activeCurrency
   );
 
-  const reconciled = reconcilePdfSnapshot({ analytics: rawAnalytics, reallocation, currency: activeCurrency, kpi, metrics, accountBaseline });
+  const reconciled = reconcilePdfSnapshot({ analytics: rawAnalytics, reallocation, currency: activeCurrency, kpi: effectiveKpi, metrics, accountBaseline });
 
   return (
     <Document title={`${effectiveOrgTitle} - Executive Audit`} author="Sieve Zero-Server Core">

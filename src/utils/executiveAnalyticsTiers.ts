@@ -94,10 +94,11 @@ export function computeExecutiveTiers(
   }
 
   const kpiExt = kpi as (KPISummary & { accountBaseline?: AccountBaseline; exploratoryClicks?: number; reallocationYieldConvs?: number; waterfallMicros?: { securedMicros: bigint | number; exploratoryMicros: bigint | number; wasteMicros: bigint | number; totalSpendMicros: bigint | number } }) | undefined;
-  const baselineMetrics = (kpiExt?.accountBaseline ?? kpi?.baselineMetrics) as (Partial<BaselineAccountMetrics> & AccountBaseline) | undefined;
+  const baselineMetrics = (kpiExt?.accountBaseline ?? kpi?.baselineMetrics) as (Partial<BaselineAccountMetrics> & AccountBaseline & { total_conv_value_micros?: bigint | number }) | undefined;
   const effectiveTotalSpend = baselineMetrics?.totalSpendMicros !== undefined ? Number(baselineMetrics.totalSpendMicros) / 1e6 : (typeof baselineMetrics?.totalSpend === 'number' ? baselineMetrics.totalSpend : rawTotalSpend);
   const effectiveConvs = baselineMetrics?.totalConversionsMicros !== undefined ? Number(baselineMetrics.totalConversionsMicros) / 1e6 : (baselineMetrics?.totalConversions ?? totalConversions);
-  const effectiveRev = baselineMetrics?.totalConvValueMicros !== undefined ? Number(baselineMetrics.totalConvValueMicros) / 1e6 : (baselineMetrics?.totalRevenueMicros !== undefined ? Number(baselineMetrics.totalRevenueMicros) / 1e6 : (typeof baselineMetrics?.totalConvValue === 'number' ? baselineMetrics.totalConvValue : totalRevenue));
+  const rawRevMicros = baselineMetrics?.totalConvValueMicros ?? baselineMetrics?.total_conv_value_micros ?? baselineMetrics?.totalRevenueMicros;
+  const effectiveRev = rawRevMicros !== undefined && Number(rawRevMicros) > 0 ? Number(rawRevMicros) / 1e6 : (typeof baselineMetrics?.totalConvValue === 'number' ? baselineMetrics.totalConvValue : totalRevenue);
   const totalSpend = effectiveTotalSpend;
   const empiricalCVR = totalClicks > 0 && effectiveConvs > 0 ? effectiveConvs / totalClicks : 0;
   const baselineCVR = empiricalCVR > 0 ? Math.min(0.25, Math.max(0.01, empiricalCVR)) : 0.035;
@@ -205,13 +206,14 @@ export function computeExecutiveTiers(
 
   const finalTotalSpend = r2(securedSpend + exploratorySpend + wasteSpend);
   const protectedConflictsCount = keywords.filter((k) => k.hasCollision).slice(0, 6).length;
+  const resolvedExactLockedCount = protectedConflictsCount > 0 ? protectedConflictsCount : exactLockedCount;
   const result = {
     wasteBleed: {
       amount: totalWaste, formatted: formatCurrency(totalWaste, currency),
       cpaDrag, formattedCpaDrag: formatCurrency(cpaDrag, currency), dragRatioPercent, candidateCount: kpi?.totalKeywords || 0,
     },
     safeListProtection: {
-      protectedConversions, securedRevenue, formattedSecuredRevenue: formatCurrency(securedRevenue, currency), collisionCount, exactLockedCount,
+      protectedConversions, securedRevenue, formattedSecuredRevenue: formatCurrency(securedRevenue, currency), collisionCount, exactLockedCount: resolvedExactLockedCount,
     },
     exploratoryRisk: {
       highRiskClicks, highRiskSpend: roundedHighRiskSpend, formattedHighRiskSpend: formatCurrency(roundedHighRiskSpend, currency),

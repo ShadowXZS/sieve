@@ -27,7 +27,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({ classNam
   const { keywords, filteredKeywords, thresholds, kpi, currency } = useSieveStore();
 
   const analytics = useMemo(() => {
-    const activeKeywords = filteredKeywords.length > 0 ? filteredKeywords : keywords;
+    const activeKeywords = keywords.length > 0 ? keywords : filteredKeywords;
     return computeExecutiveAnalytics(activeKeywords, thresholds, kpi, currency);
   }, [keywords, filteredKeywords, thresholds, kpi, currency]);
 

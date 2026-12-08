@@ -3,9 +3,9 @@
  * pinned sessionId streaming, Arrow IPC transferables, exhaustive 1:1 WorkerCommand handling.
  */
 import * as arrow from 'apache-arrow';
-import { SieveWasmBridge, SieveStreamingSession, NegativeMatchMode, parseColumnarBuffer, type ParsedColumnarBuffer } from '../sieve.ts';
+import { SieveWasmBridge, SieveStreamingSession, NegativeMatchMode, parseColumnarBuffer, type ParsedColumnarBuffer, type QueryRecordJson } from '../sieve.ts';
 import { getResponseTransferables, type WorkerCommand, type WorkerResponse, type PersistedNegativeKeyword, type NegativeCollisionResult, type MetricAggregateRecord } from './protocol.ts';
-import type { CollisionMatchMode } from '../domain/types/index.ts';
+import type { CollisionMatchMode, CurrencyMicros } from '../domain/types/index.ts';
 
 export interface WorkerCandidate {
   readonly keyword: string; readonly matchType: 'broad' | 'phrase' | 'exact'; readonly confidenceScore: number;
@@ -63,7 +63,7 @@ function buildArrowIpc(col: ParsedColumnarBuffer): Uint8Array {
   }), 'stream');
 }
 
-function buildRowsFromColumnar(bridge: SieveWasmBridge, col: ParsedColumnarBuffer, targetCpa: number): { rows: CachedRow[]; keywords: PersistedNegativeKeyword[] } {
+function buildRowsFromColumnar(bridge: SieveWasmBridge, col: ParsedColumnarBuffer, targetCpa: number, queryRecords: QueryRecordJson[]): { rows: CachedRow[]; keywords: PersistedNegativeKeyword[] } {
   const n = col.rowCount, now = Date.now(), rows = new Array<CachedRow>(n), keywords = new Array<PersistedNegativeKeyword>(n);
   bridge.withBuffer(16, (outPtr) => {
     for (let i = 0; i < n; i++) {
@@ -76,9 +76,10 @@ function buildRowsFromColumnar(bridge: SieveWasmBridge, col: ParsedColumnarBuffe
         bridge.wasm.stats_calculate_wilson_score(BigInt(clicks), BigInt(Math.max(0, Math.round(conversions))), 1.95996, outPtr);
         confidenceScore = Math.min(0.99, Math.max(0.5, Math.round((1 - new Float64Array(bridge.memoryBuffer, outPtr, 2)[1]) * 100) / 100));
       }
-      const hasCollision = col.hasCollision[i] !== 0 || conversions > 0;
+      const hasCollision = col.hasCollision[i] !== 0 || conversions > 0, qRec = queryRecords[i];
+      const revMicros = qRec ? qRec.revenue_micros : 0, occ = qRec ? qRec.occurrence_count : 1;
       rows[i] = { keyword, matchType: 'broad', confidenceScore, marginalWaste, hasCollision, clicks, cost, conversions };
-      keywords[i] = { id: `kw_${i}`, sha256Hash: `h_${i}`, keyword, matchType: 'broad', confidenceScore, marginalWaste, hasCollision, clicks, cost, conversions, firstSeenCampaign: campaign, createdAt: now };
+      keywords[i] = { id: `kw_${i}`, sha256Hash: `h_${i}`, keyword, matchType: 'broad', confidenceScore, marginalWaste, hasCollision, clicks, cost, conversions, occurrenceCount: occ, firstSeenCampaign: campaign, createdAt: now, ...(revMicros ? { revenue: revMicros / 1_000_000, revenueMicros: revMicros } : {}) } as PersistedNegativeKeyword;
     }
   });
   return { rows, keywords };
@@ -190,13 +191,20 @@ export class SieveWorkerCore {
     if (!opts.isFinal) return this.pack({ ...base, type: 'INGEST_CHUNK_COMPLETE', statusCode: 0, bytesConsumed: u8.byteLength, rawRowsEvaluated: rawRows, uniqueQueriesAggregated: entry.session.getUniqueQueryCount() });
     entry.finalized = true;
     if (rawRows === 0) throw new Error('PARSE_ERROR: No valid search term records found');
-    const col = parseColumnarBuffer(entry.session.exportColumnarBuffer()), ipcBytes = buildArrowIpc(col), arrowIpcBuffer = new ArrayBuffer(ipcBytes.byteLength);
+    const col = parseColumnarBuffer(entry.session.exportColumnarBuffer()), queryRecords = entry.session.exportQueryRecords(), ipcBytes = buildArrowIpc(col), arrowIpcBuffer = new ArrayBuffer(ipcBytes.byteLength);
     new Uint8Array(arrowIpcBuffer).set(ipcBytes);
     this.pendingDuckDbIpc = ipcBytes;
-    const { rows, keywords } = buildRowsFromColumnar(bridge, col, opts.targetCPA ?? 50);
+    const { rows, keywords } = buildRowsFromColumnar(bridge, col, opts.targetCPA ?? 50, queryRecords);
+    let totalSpendM = 0n, totalRevM = 0n, totalConvs = 0;
+    for (const q of queryRecords) { totalSpendM += BigInt(Math.round(q.cost_micros)); totalRevM += BigInt(Math.round(q.revenue_micros)); totalConvs += q.conversions; }
+    const baselineMetrics = {
+      totalSpendMicros: totalSpendM as CurrencyMicros, totalConversions: Math.round(totalConvs * 100) / 100, totalRevenueMicros: totalRevM as CurrencyMicros,
+      baselineCpaMicros: (totalConvs > 0 ? BigInt(Math.round(Number(totalSpendM) / totalConvs)) : 0n) as CurrencyMicros,
+      baselineRoas: totalSpendM > 0n && totalConvs > 0 ? Number(totalRevM) / Number(totalSpendM) : 0, source: 'LIVE_INGESTED_DATA' as const,
+    };
     entry.cachedRows = rows;
     opts.emit?.({ ...base, type: 'INGEST_CHUNK_PROGRESS', bytesConsumed: total, rawRowsEvaluated: rawRows });
-    const uniqueCount = entry.session.getUniqueQueryCount(), telemetry = { rawRowsEvaluated: rawRows, uniqueQueriesAggregated: uniqueCount };
+    const uniqueCount = entry.session.getUniqueQueryCount(), telemetry = { rawRowsEvaluated: rawRows, uniqueQueriesAggregated: uniqueCount, baselineMetrics };
     if (opts.mode === 'parse') return this.pack({ ...base, type: 'PARSE_SUCCESS', recordBatchBuffer: arrowIpcBuffer, rowCount: col.rowCount, rawRowsEvaluated: rawRows, uniqueQueriesAggregated: uniqueCount });
     if (opts.mode === 'parse_ingest') {
       const candidates = rows.filter((r) => r.clicks >= (opts.minClicks ?? 1) && r.confidenceScore >= (opts.minConf ?? 0));
