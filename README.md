@@ -9,6 +9,7 @@
 [![Privacy: 0 B Egress](https://img.shields.io/badge/Privacy-0%20B%20Egress-success.svg)](https://github.com/ShadowXZS/sieve)
 
 - **Live App:** [sievexql.vercel.app](https://sievexql.vercel.app/)
+- **Sample Benchmark Dataset:** [`tests/google_ads_search_terms_100k.csv`](tests/google_ads_search_terms_100k.csv) *(Ready-to-use 100,000-row synthetic Google Ads report included in this repo—download and drop it into the app if you want to test SIEVE without uploading your own account data.)*
 - **Source:** [github.com/ShadowXZS/sieve](https://github.com/ShadowXZS/sieve)
 - **License:** AGPL-3.0
 
