@@ -80,7 +80,7 @@ SIEVE runs locally inside your browser's WebAssembly and Worker memory:
 │                   YOUR WEB BROWSER                     │
 │                                                        │
 │  ┌───────────────┐     Zero-Copy      ┌─────────────┐  │
-│  │ CSV Ingestion │ ──────────────────► │ WebAssembly │  │
+│  │ CSV Ingestion │ ─────────────────► │ WebAssembly │  │
 │  └───────────────┘   ArrayBuffers     │ Linear Mem  │  │
 │                                       └──────┬──────┘  │
 │  ┌───────────────┐     Arrow IPC             │         │
