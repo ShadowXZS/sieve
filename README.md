@@ -1,6 +1,6 @@
 # SIEVE
 
-**A local-first, zero-egress PPC search term audit engine and econometric capital allocator.**
+**Drop in your Google Ads or Amazon PPC Search Term Report. Sieve finds wasted ad spend and builds a safe negative keyword list in seconds—100% offline in your browser so client data never touches a server.**
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![TypeScript: 5.x](https://img.shields.io/badge/TypeScript-5.x-3178C6.svg?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
