@@ -2,13 +2,14 @@
 
 **Drop in your Google Ads or Amazon PPC Search Term Report. Sieve finds wasted ad spend and builds a safe negative keyword list in seconds—100% offline in your browser so client data never touches a server.**
 
-[AI Assisted]
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![TypeScript: 5.x](https://img.shields.io/badge/TypeScript-5.x-3178C6.svg?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![React: 18 / 19](https://img.shields.io/badge/React-18%20%2F%2019-61DAFB.svg?logo=react&logoColor=black)](https://react.dev/)
 [![Engine: DuckDB-WASM](https://img.shields.io/badge/Engine-DuckDB--WASM-FFF000.svg?logo=duckdb&logoColor=black)](https://duckdb.org/)
 [![Privacy: 0 B Egress](https://img.shields.io/badge/Privacy-0%20B%20Egress-success.svg)](https://github.com/ShadowXZS/sieve)
 
+
+[AI Assisted]
 - **Live App:** [sievexql.vercel.app](https://sievexql.vercel.app/)
 - **Ready-to-Test Sample CSV:** [`tests/google_ads_search_terms_100k.csv`](tests/google_ads_search_terms_100k.csv) *(100,000-row synthetic Google Ads export included in the repo—download it and drag it straight into the app to test without using real account data.)*
 - **Synthetic CSV Generator:** [`tests/generate_google_ads_csv.py`](tests/generate_google_ads_csv.py) *(Zero-dependency Python script to generate custom-sized benchmark datasets.)*
