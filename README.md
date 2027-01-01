@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="Public/sieve.png" alt="SIEVE Logo" width="120" />
+<img src="public/sieve.png" alt="SIEVE Logo" width="120" />
 
 <h1>SIEVE</h1>
 
